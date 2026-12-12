@@ -189,11 +189,22 @@ is vendored here.
 
 - Browser sweeps on :5225 (Minima blink/Serial/ADC/PWM/I2C/SPI/UART/
   DAC cells + WiFi scan/HTTP/LED-matrix cells) and in-browser pace
-  re-verification at 1×/2×. Headless Chromium died twice under host
-  memory pressure during smoke attempts (2026-12-12) — retry when
-  the host is quiet. Evidence so far: production build green, dev
-  server :5225 HTTP 200, vendor assets served 200, runner chunks
-  present in dist.
+  re-verification at 1×/2×. Diagnosis so far (2026-12-12):
+  app mounts and `OpenHWE2E` appears in ≤5 s with NO route
+  interception (diag script), but spec runs registering
+  `**/api/**` + `**/api/compile**` handlers time out at readiness
+  (90 s waited) — interception interaction under investigation;
+  the diag script (absolute goto, compile route registered first)
+  DID mount with both handlers, so the discriminator is route
+  registration/evaluate-context details, not the runner.
+  Spec-side bugs already fixed: compile-route anchor (was matching
+  Vite `/src/compile/*`), `forMs` evaluate arg, persistent-context
+  API use, `isProgrammableBoardType` tokens (board was falling
+  back to AVR runner + `arduino:avr:uno` FQBN). Per-cell RSS abort
+  guard in spec (>1 GiB profile tree). Evidence so far: production
+  build green, dev server :5225 HTTP 200, vendor assets served
+  200, runner chunks present in dist, minima+wifi .bin fixtures
+  compile (39,132 B / 61,896 B).
 - Backend compile proof through :5000 for the renesas_uno registry
   entry (compiler image must install arduino:renesas_uno 1.6.0;
   local arduino-cli compiles of minima blink + WiFiS3 sketch pass).
