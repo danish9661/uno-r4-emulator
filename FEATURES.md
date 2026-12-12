@@ -29,7 +29,7 @@ proof is marked ⏳ or —.
 | SPI (RSPI master/slave, SD-card model) | ✅ | ✅ |
 | I2C (RIIC master/slave + virtual EEPROM) | ✅ | ✅ |
 | CAN 2.0B (mailbox, RX/TX FIFO, errors) | ✅ | ✅ |
-| CAN FD | ⏳ | ⏳ |
+| CAN FD | — | — |
 | Data-flash + EEPROM persistence | ✅ | ✅ |
 | RTC (calendar + alarm) | ✅ | ✅ |
 | Watchdog (WDT/IWDT) | ✅ | ✅ |
@@ -83,8 +83,11 @@ user sketches always target the RA4M1 only.
   virtual SD (`ra4m1_spi_ok`, `ra4m1_sd_ok`).
 - **CAN.** Classic CAN 2.0B: mailboxes, RX/TX FIFOs (MB24), self-test
   loopback, error counters/bus-off (`ra4m1_can_ok`, `ra4m1_can_fifo_ok`,
-  `ra4m1_can_error_ok`). **CAN FD frames are not modelled** (⏳):
-  payloads are capped at 8 bytes in the mailbox/FIFO/component paths.
+  `ra4m1_can_error_ok`). **CAN FD does not exist on RA4M1**
+  (— by silicon): `R7FA4M1AB.h` defines no FD mailbox registers
+  (only CANFD clock regs), FSP ships `r_can.h` only (no
+  `r_can_fd`), and Arduino_CAN splits `R7FA4M1_CAN` (classic)
+  from `R7FA6M5_CAN` (FD, RA6M5-only, `CANFD_HOWMANY`).
 - **USB.** USBFS endpoint FIFOs + virtual-host enumeration (CDC
   hello/echo proven: `ra4m1_usb_serial_hello`, `ra4m1_usb_cdc_echo`),
   HID keyboard, suspend/resume, MSC mock chip (BOT+SCSI).
@@ -139,7 +142,7 @@ user sketches always target the RA4M1 only.
 
 ## Known limitations / remaining work
 
-- CAN FD frames not modelled (classic 2.0B only).
+- CAN FD: N/A by silicon (RA4M1 is CAN 2.0B; see above). Classic CAN 2.0B is proven.
 - TLS (`WiFiSSLClient`), `WiFiServer` sockets, BLE HCI passthrough:
   modem answers `ERROR` (⏳).
 - S3 coprocessor firmware image: none exists in the pinned pair
@@ -209,9 +212,8 @@ is vendored here.
   59 MB, Minima idle 74 MB, blink 129 MB, WiFi idle 179 MB, WiFi RPC
   cell 204 MB; constrained-heap 256 MB self-cap run completes at
   ~284 MB RSS). Remaining: per-slice allocation audit in pump loop.
-- CAN FD: not modelled — missing mechanism is the RA4M1 CANFD mailbox
-  FD payload layout + FSP `r_can_fd` configuration; classic CAN 2.0B
-  is proven. Implementing FD needs register-level proof firmware.
+- CAN FD: N/A by silicon (evidence above) — no mailbox FD layout
+  exists to implement on R7FA4M1AB3CFM. Implementing FD needs register-level proof firmware.
 
 - Speed gate PASSED (quiet window, load 1.46): 1× −0.008 %,
   2× +0.118 % over 60 s windows. See git history for earlier
