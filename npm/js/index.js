@@ -31,7 +31,8 @@ import {
   RPC_PROTOCOL, RA_HZ, S3_HZ, SCI_BASE, SCI_MODEM, SCI_SERIAL1,
   QUEUE_LIMITS, BoundedBytes, latencyStats
 } from './rpc.js';
-import { NodeGateway } from './gateway-node.js';
+// NOTE: gateway-node.js (node:net/dns) is imported lazily in Node
+// only — a static import would break browser module loading.
 
 export { RPC_PROTOCOL, RA_HZ, S3_HZ, SCI_BASE, SCI_MODEM, SCI_SERIAL1 };
 export { PaceController, MatrixDecoder };
@@ -77,7 +78,7 @@ export class UnoR4BoardSession {
     this.onLog = opts.onLog || (() => {});
     this.onEvent = opts.onEvent || (() => {});
     this.enumerateUsbOnStart = opts.enumerateUsb !== false && this.variant === 'minima';
-    this.gateway = opts.gateway || (isNode ? new NodeGateway() : null);
+    this.gateway = opts.gateway || null; // Node default resolved in _initWorkers
     this.hasS3 = this.variant === 'wifi' || !!opts.s3Wasm;
 
     this.pace = new PaceController({ speed: this.speed });
@@ -107,6 +108,10 @@ export class UnoR4BoardSession {
   }
 
   async _initWorkers(opts) {
+    if (isNode && !this.gateway) {
+      const { NodeGateway } = await import('./gateway-node.js');
+      this.gateway = new NodeGateway();
+    }
     const glueUrl = opts.glueUrl || urlOf('../pkg/uno_r4_minima_wasm.js').href;
     const wasmUrl = opts.wasmUrl || urlOf('../pkg/uno_r4_minima_wasm_bg.wasm').href;
     let wasmBytes;
