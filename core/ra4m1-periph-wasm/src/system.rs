@@ -28,7 +28,28 @@ static WATCHDOG_RESET_EVENT: AtomicBool = AtomicBool::new(false);
 static MPU_ENABLED: AtomicBool = AtomicBool::new(false);
 /// True while the guest holds MPU_CTRL.ENABLE (protection unmodeled).
 pub fn is_mpu_enabled() -> bool { MPU_ENABLED.load(Ordering::Acquire) }
-pub fn set_mpu_enabled(v: bool) { MPU_ENABLED.store(v, Ordering::Release); }
+pub fn set_mpu_enabled(v: bool) { MPU_ENABLED.store(v, Ordering::Release); recompute_ctx_key(); }
+
+// Combined MPU-check context key for the CPU fetch-XN cache:
+// gen<<4 | priv<<3 | hfnmi<<2 | force_unpriv<<1 | enabled. Recomputed
+// by every setter that feeds mpu_check, so the run loop's per-instr
+// gate is one Relaxed load instead of five.
+static CTX_KEY: AtomicU32 = AtomicU32::new(0);
+pub fn ctx_key() -> u32 { CTX_KEY.load(Ordering::Relaxed) }
+fn recompute_ctx_key() {
+    let key = (mpu_gen() << 4)
+        | ((CURRENT_PRIV.load(Ordering::Relaxed) as u32) << 3)
+        | ((CURRENT_HFNMI.load(Ordering::Relaxed) as u32) << 2)
+        | ((MPU_FORCE_UNPRIV.load(Ordering::Relaxed) as u32) << 1)
+        | ((MPU_ENABLED.load(Ordering::Relaxed) as u32));
+    CTX_KEY.store(key, Ordering::Relaxed);
+}
+
+// MPU configuration generation: bumped on every MPU register write so
+// the CPU fetch-XN page cache (cpu/mod.rs) can key on config version.
+static MPU_GEN: AtomicU32 = AtomicU32::new(0);
+pub fn mpu_gen() -> u32 { MPU_GEN.load(Ordering::Relaxed) }
+pub fn bump_mpu_gen() { MPU_GEN.fetch_add(1, Ordering::Relaxed); recompute_ctx_key(); }
 // Current CPU context for the MPU check (FlatMemory has no CPU handle).
 // Updated at Cpu::new/reset, exception entry/return, and MSR CONTROL —
 // the only points where (ipsr, CONTROL) change, so there is zero
@@ -40,6 +61,7 @@ pub fn current_hfnmi() -> bool { CURRENT_HFNMI.load(Ordering::Relaxed) }
 pub fn set_cpu_context(priv_: bool, hfnmi: bool) {
     CURRENT_PRIV.store(priv_, Ordering::Relaxed);
     CURRENT_HFNMI.store(hfnmi, Ordering::Relaxed);
+    recompute_ctx_key();
 }
 // Live exception number for ICSR.VECTACTIVE (SCB reads have no CPU
 // handle, like the privilege cache above). Updated at every take/chain/
@@ -51,7 +73,7 @@ pub fn set_current_ipsr(v: u32) { CURRENT_IPSR.store(v, Ordering::Relaxed); }
 // memory as-unprivileged even in handler mode). Set/cleared around the
 // single access by a Drop guard in the decoder, so no path leaks it.
 static MPU_FORCE_UNPRIV: AtomicBool = AtomicBool::new(false);
-pub fn set_mpu_force_unpriv(v: bool) { MPU_FORCE_UNPRIV.store(v, Ordering::Relaxed); }
+pub fn set_mpu_force_unpriv(v: bool) { MPU_FORCE_UNPRIV.store(v, Ordering::Relaxed); recompute_ctx_key(); }
 pub(crate) fn mpu_force_unpriv() -> bool { MPU_FORCE_UNPRIV.load(Ordering::Relaxed) }
 // CCR.UNALIGN_TRP cache for the access hot path (mem.rs must not do a
 // model read per access): refreshed on every SCB CCR write. Reset state
@@ -64,14 +86,29 @@ pub(crate) fn unalign_trp() -> bool { UNALIGN_TRP.load(Ordering::Relaxed) }
 // fetch (one-instruction imprecision, documented; flags exact).
 static ALIGN_FAULT_VALID: AtomicBool = AtomicBool::new(false);
 static ALIGN_FAULT_ADDR: AtomicU32 = AtomicU32::new(0);
+// Combined deferred-fault flag for the CPU loop-top fast gate: pend_*
+// set it, the loop recomputes it from the individual VALID bits after
+// draining. One Relaxed load per instruction when idle.
+static FAULT_ANY: AtomicBool = AtomicBool::new(false);
+pub fn fault_any_pending() -> bool { FAULT_ANY.load(Ordering::Relaxed) }
+pub fn fault_any_recompute() {
+    FAULT_ANY.store(
+        MPU_FAULT_VALID.load(Ordering::Relaxed)
+            || ALIGN_FAULT_VALID.load(Ordering::Relaxed)
+            || BUS_FAULT_VALID.load(Ordering::Relaxed),
+        Ordering::Relaxed);
+}
+
 pub fn pend_align_fault(addr: u32) {
     if ALIGN_FAULT_VALID.load(Ordering::Relaxed) {
         return;
     }
     ALIGN_FAULT_ADDR.store(addr, Ordering::Relaxed);
     ALIGN_FAULT_VALID.store(true, Ordering::Release);
+    FAULT_ANY.store(true, Ordering::Relaxed);
 }
 pub fn take_align_fault() -> Option<u32> {
+    if !ALIGN_FAULT_VALID.load(Ordering::Relaxed) { return None; }
     if ALIGN_FAULT_VALID.swap(false, Ordering::Acquire) {
         Some(ALIGN_FAULT_ADDR.load(Ordering::Relaxed))
     } else {
@@ -94,8 +131,10 @@ pub fn pend_bus_fault(addr: u32, exec: bool) {
     BUS_FAULT_ADDR.store(addr, Ordering::Relaxed);
     BUS_FAULT_EXEC.store(exec, Ordering::Relaxed);
     BUS_FAULT_VALID.store(true, Ordering::Release);
+    FAULT_ANY.store(true, Ordering::Relaxed);
 }
 pub fn take_bus_fault() -> Option<(u32, bool)> {
+    if !BUS_FAULT_VALID.load(Ordering::Relaxed) { return None; }
     if BUS_FAULT_VALID.swap(false, Ordering::Acquire) {
         Some((BUS_FAULT_ADDR.load(Ordering::Relaxed), BUS_FAULT_EXEC.load(Ordering::Relaxed)))
     } else {
@@ -119,8 +158,10 @@ pub fn pend_mpu_fault(addr: u32, exec: bool) {
     MPU_FAULT_ADDR.store(addr, Ordering::Relaxed);
     MPU_FAULT_EXEC.store(exec, Ordering::Relaxed);
     MPU_FAULT_VALID.store(true, Ordering::Release);
+    FAULT_ANY.store(true, Ordering::Relaxed);
 }
 pub fn take_mpu_fault() -> Option<(u32, bool)> {
+    if !MPU_FAULT_VALID.load(Ordering::Relaxed) { return None; }
     if MPU_FAULT_VALID.swap(false, Ordering::Acquire) {
         Some((MPU_FAULT_ADDR.load(Ordering::Relaxed), MPU_FAULT_EXEC.load(Ordering::Relaxed)))
     } else {

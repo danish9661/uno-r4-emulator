@@ -763,7 +763,7 @@ fn fault(c: &mut Cpu, pc: u32, op1: u16, op2: u16, l: u8) -> bool {
 /// Returns true when the divide must not execute (caller returns the
 /// fault state). PC is advanced first: the fault is precise at the next
 /// instruction, matching the other synchronous raises.
-fn div0_trap(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut dyn Memory, pc: u32) -> bool {
+fn div0_trap<M: Memory>(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut M, pc: u32) -> bool {
     if sys.p.read(sys, 0xE000ED14, 4) & (1 << 4) == 0 {
         return false;
     }
@@ -795,10 +795,10 @@ impl Drop for UnprivAccess {
 /// wilderness with bit0 set). Branching to ARM state (bit0
 /// clear, non-EXC_RETURN) is a fault on Cortex-M (no ARM state); halting
 /// loudly beats silently running garbage.
-fn branch(
+fn branch<M: Memory>(
     c: &mut Cpu,
     sys: &WasmSystem,
-    mem: &mut dyn Memory,
+    mem: &mut M,
     t: u32,
     pc: u32,
     op1: u16,
@@ -986,13 +986,14 @@ fn shift_op(v: u32, typ: u32, amt: u32, ci: u32, reg: bool) -> (u32, u32) {
     }
 }
 
-pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut dyn Memory, op: u16, pc: u32) -> bool {
+#[inline(always)]
+pub fn exec16<M: Memory>(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut M, op: u16, pc: u32) -> bool {
     let o = op as u32;
     // Snapshot predication BEFORE it_ok consumes/resets the slot.
     cpu.it_pred = cpu.it_n > 0;
     // IT predication: a not-taken instruction is still a 2-byte NOP for PC
     // purposes (and still consumes its IT slot).
-    if !it_ok(cpu, sys) {
+    if cpu.it_n != 0 && !it_ok(cpu, sys) {
         adv(cpu, pc, 2);
         return true;
     }
@@ -1778,10 +1779,10 @@ fn alu_op(
     }
 }
 
-pub fn exec32(
+pub fn exec32<M: Memory>(
     cpu: &mut Cpu,
     sys: &WasmSystem,
-    mem: &mut dyn Memory,
+    mem: &mut M,
     op1: u16,
     op2: u16,
     pc: u32,
@@ -1789,7 +1790,7 @@ pub fn exec32(
     let o1 = op1 as u32;
     let o2 = op2 as u32;
     cpu.it_pred = cpu.it_n > 0;
-    if !it_ok(cpu, sys) {
+    if cpu.it_n != 0 && !it_ok(cpu, sys) {
             adv(cpu, pc, 4);
             return true;
         }

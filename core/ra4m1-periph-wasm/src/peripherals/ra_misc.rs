@@ -143,16 +143,28 @@ impl RaAgt {
         self.div_acc += dt;
         let mut steps = self.div_acc / 16;
         self.div_acc %= 16;
-        while steps > 0 {
+        // Bulk-advance with identical semantics (and identical per-event
+        // raises): decrements that cannot underflow collapse into one
+        // subtraction; only the underflow steps loop, one raise each.
+        // The naive per-step loop cost ~3000 iterations per 48k-instr
+        // chunk per running AGT and capped the engine near 34 MIPS.
+        let c = self.counter() as u64;
+        if steps <= c {
+            self.set_counter((c - steps) as u16);
+            return;
+        }
+        steps -= c; // counter reaches 0; the next step underflows
+        loop {
+            self.set_counter(self.reload);
+            self.regs[0x08] |= 1 << 5; // TUNDF
+            crate::system::icu_raise_event(sys, self.underflow_event);
             steps -= 1;
-            let c = self.counter();
-            if c == 0 {
-                self.set_counter(self.reload);
-                self.regs[0x08] |= 1 << 5; // TUNDF
-                crate::system::icu_raise_event(sys, self.underflow_event);
-            } else {
-                self.set_counter(c - 1);
+            let r = self.reload as u64;
+            if steps <= r {
+                self.set_counter((r - steps) as u16);
+                return;
             }
+            steps -= r; // counter runs reload -> 0, next step underflows
         }
     }
 }

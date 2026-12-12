@@ -110,6 +110,10 @@ pub struct PeripheralSlot<T> {
 pub struct Peripherals {
 pub(crate) peripherals: Vec<PeripheralSlot<RefCell<Box<dyn Peripheral>>>>,
     pub nvic: RefCell<nvic::Nvic>,
+    /// Cached index of the Mpu slot (slots are immutable after
+    /// construction). Avoids a ~60-slot borrow+downcast scan on
+    /// every MPU check (per memory access + per fetch).
+    pub(crate) mpu_idx: std::cell::Cell<Option<usize>>,
     pub gpio: RefCell<GpioPorts>,
     pub syscfg: RefCell<syscfg::Syscfg>,
 }
@@ -219,12 +223,9 @@ impl Peripherals {
         let priv_ = priv_ && !crate::system::mpu_force_unpriv();
         // The MPU slot is found by its fixed base, NOT by the access
         // address (which usually lives in RAM/FLASH, not in any slot).
-        for slot in &self.peripherals {
-            if slot.start == 0xE000_ED90 {
-                if let Some(mpu) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<Mpu>() {
-                    return mpu.check_range(addr, size, write, exec, priv_, hfnmi);
-                }
-                break;
+        if let Some(i) = self.mpu_slot_idx() {
+            if let Some(mpu) = self.peripherals[i].peripheral.borrow_mut().as_any_mut().downcast_mut::<Mpu>() {
+                return mpu.check_range(addr, size, write, exec, priv_, hfnmi);
             }
         }
         // No MPU slot (minimal map): fail open.
@@ -234,16 +235,24 @@ impl Peripherals {
     /// Device-memory query for the unaligned-Device rule (see Mpu): false
     /// with the MPU off, unmatched, or slotless (background Normal for
     /// the memory paths that consult this).
+    fn mpu_slot_idx(&self) -> Option<usize> {
+        if let Some(i) = self.mpu_idx.get() { return Some(i); }
+        for (i, slot) in self.peripherals.iter().enumerate() {
+            if slot.start == 0xE000_ED90 {
+                self.mpu_idx.set(Some(i));
+                return Some(i);
+            }
+        }
+        None
+    }
+
     pub fn mpu_is_device(&self, addr: u32) -> bool {
         if !crate::system::is_mpu_enabled() {
             return false;
         }
-        for slot in &self.peripherals {
-            if slot.start == 0xE000_ED90 {
-                if let Some(mpu) = slot.peripheral.borrow_mut().as_any_mut().downcast_mut::<Mpu>() {
-                    return mpu.is_device(addr);
-                }
-                break;
+        if let Some(i) = self.mpu_slot_idx() {
+            if let Some(mpu) = self.peripherals[i].peripheral.borrow_mut().as_any_mut().downcast_mut::<Mpu>() {
+                return mpu.is_device(addr);
             }
         }
         false
@@ -322,6 +331,7 @@ impl Peripherals {
         let mut peripherals = Peripherals {
             peripherals: Vec::new(),
             nvic: RefCell::new(nvic::Nvic::default()),
+                        mpu_idx: std::cell::Cell::new(None),
             gpio: RefCell::new(gpio),
             syscfg: RefCell::new(syscfg::Syscfg::default()),
         };
@@ -474,6 +484,7 @@ impl Peripherals {
         let mut peripherals = Peripherals {
             peripherals: Vec::new(),
             nvic: RefCell::new(nvic::Nvic::default()),
+                        mpu_idx: std::cell::Cell::new(None),
             gpio: RefCell::new(gpio),
             syscfg: RefCell::new(syscfg::Syscfg::default()),
         };
@@ -605,6 +616,7 @@ impl Peripherals {
         let mut p = Peripherals {
             peripherals: Vec::new(),
             nvic: RefCell::new(nvic::Nvic::default()),
+                        mpu_idx: std::cell::Cell::new(None),
             gpio: RefCell::new(gpio),
             syscfg: RefCell::new(syscfg::Syscfg::default()),
         };

@@ -14,6 +14,11 @@ pub trait Memory {
     /// precisely instead of executing a dummy NOP (which would advance PC
     /// and let the re-fault clobber BFAR).
     fn is_mapped(&self, addr: u32) -> bool;
+    /// fetch16 + mapped in one pass (run loop: avoids the double
+    /// range-check of is_mapped-then-fetch per instruction).
+    fn fetch16_checked(&self, addr: u32) -> (u16, bool) {
+        (self.fetch16(addr), self.is_mapped(addr))
+    }
     fn write8(&mut self, addr: u32, v: u8);
     fn write16(&mut self, addr: u32, v: u16);
     fn write32(&mut self, addr: u32, v: u32);
@@ -57,6 +62,15 @@ pub struct FlatMemory {
     /// Last unmapped access (read or write), for diagnostics. Reads of
     /// unmapped memory return 0; writes are dropped.
     pub bad: Cell<Option<u32>>,
+    /// fetch16 region cache: (base, len, kind) with kind 0=flash,
+    /// 1=ram, 2+idx=extra[idx]. Sequential fetches hit one interval
+    /// check instead of flash/RAM/extra dispatch each halfword.
+    /// Only set for non-peripheral fast-path hits (see fetch16).
+    pub fetch_cache: Cell<Option<(u32, u32, u32)>>,
+    /// Data-access MPU verdict cache: (ctx_key, addr>>5, write, allow).
+    /// 32B blocks are eligibility-uniform (see mpu_check fast path);
+    /// faults still pend on every denied hit.
+    pub mpu_cache: Cell<Option<(u32, u32, u32, bool)>>,
 }
 
 impl FlatMemory {
@@ -68,6 +82,8 @@ impl FlatMemory {
             flash_base: 0x08000000,
             ram_base: 0x20000000,
             bad: Cell::new(None),
+            fetch_cache: Cell::new(None),
+            mpu_cache: Cell::new(None),
         }
     }
 
@@ -399,13 +415,28 @@ impl FlatMemory {
         if !crate::system::is_mpu_enabled() {
             return false;
         }
-        match crate::sys().p.mpu_check(addr, size, write, false) {
-            Some(_) => {
-                crate::system::pend_mpu_fault(addr, false);
-                true
+        let key = crate::system::ctx_key();
+        let block = addr >> 5;
+        let mode = write as u32;
+        let fits = (addr & 31) + size <= 32;
+        if fits {
+            if let Some((k, b, m, allow)) = self.mpu_cache.get() {
+                if k == key && b == block && m == mode {
+                    if !allow {
+                        crate::system::pend_mpu_fault(addr, false);
+                    }
+                    return !allow;
+                }
             }
-            None => false,
         }
+        let deny = crate::sys().p.mpu_check(addr, size, write, false).is_some();
+        if deny {
+            crate::system::pend_mpu_fault(addr, false);
+        }
+        if fits {
+            self.mpu_cache.set(Some((key, block, mode, !deny)));
+        }
+        deny
     }
 }
 
@@ -413,6 +444,7 @@ impl Memory for FlatMemory {
     fn service_sync_dma(&mut self) {
         self.service_sync_dma_inner();
     }
+    #[inline(always)]
     fn read8(&self, addr: u32) -> u8 {
         if is_periph(addr) {
             // MPU first: a faulting access must not reach model side
@@ -452,11 +484,27 @@ impl Memory for FlatMemory {
             0
         }
     }
+    #[inline(always)]
     fn fetch16(&self, addr: u32) -> u16 {
         if is_periph(addr) {
             // No MPU data check: the loop-top XN check owns execute
             // permission (and reports the correct IACCVIOL-class fault).
             return crate::sys().p.read(crate::sys(), addr, 2) as u16;
+        }
+        // Region cache hit: both bytes inside the cached interval.
+        if let Some((base, len, kind)) = self.fetch_cache.get() {
+            let off = addr.wrapping_sub(base);
+            if off + 1 < len {
+                let b = off as usize;
+                return match kind {
+                    0 => (self.flash[b] as u16) | ((self.flash[b + 1] as u16) << 8),
+                    1 => (self.ram[b] as u16) | ((self.ram[b + 1] as u16) << 8),
+                    k => {
+                        let r = &self.extra[(k - 2) as usize];
+                        (r.data[b] as u16) | ((r.data[b + 1] as u16) << 8)
+                    }
+                };
+            }
         }
         // Fast path: both bytes inside one region (the common case).
         // Falls back to the byte-wise faulting path at region edges.
@@ -464,17 +512,20 @@ impl Memory for FlatMemory {
         let hi = addr.wrapping_add(1);
         if self.in_flash(lo) {
             if self.in_flash(hi) {
+                self.fetch_cache.set(Some((self.flash_base, self.flash.len() as u32, 0)));
                 let b = (addr - self.flash_base) as usize;
                 return (self.flash[b] as u16) | ((self.flash[b + 1] as u16) << 8);
             }
         } else if self.in_ram(lo) {
             if self.in_ram(hi) {
+                self.fetch_cache.set(Some((self.ram_base, self.ram.len() as u32, 1)));
                 let b = (addr - self.ram_base) as usize;
                 return (self.ram[b] as u16) | ((self.ram[b + 1] as u16) << 8);
             }
         } else if let Some(idx) = self.extra_idx(lo) {
             let r = &self.extra[idx];
             if hi >= r.base && (hi - r.base) < r.data.len() as u32 {
+                self.fetch_cache.set(Some((r.base, r.data.len() as u32, idx as u32 + 2)));
                 let b = (addr - r.base) as usize;
                 return (r.data[b] as u16) | ((r.data[b + 1] as u16) << 8);
             }
@@ -486,6 +537,37 @@ impl Memory for FlatMemory {
             _ => 0,
         }
     }
+    fn fetch16_checked(&self, addr: u32) -> (u16, bool) {
+        if is_periph(addr) {
+            return (self.fetch16(addr), true);
+        }
+        if let Some((base, len, kind)) = self.fetch_cache.get() {
+            let off = addr.wrapping_sub(base);
+            if off + 1 < len {
+                let b = off as usize;
+                let v = match kind {
+                    0 => (self.flash[b] as u16) | ((self.flash[b + 1] as u16) << 8),
+                    1 => (self.ram[b] as u16) | ((self.ram[b + 1] as u16) << 8),
+                    k => {
+                        let r = &self.extra[(k - 2) as usize];
+                        (r.data[b] as u16) | ((r.data[b + 1] as u16) << 8)
+                    }
+                };
+                return (v, true);
+            }
+        }
+        if self.in_flash(addr) && self.in_flash(addr.wrapping_add(1)) {
+            self.fetch_cache.set(Some((self.flash_base, self.flash.len() as u32, 0)));
+            let b = (addr - self.flash_base) as usize;
+            return ((self.flash[b] as u16) | ((self.flash[b + 1] as u16) << 8), true);
+        }
+        if self.in_ram(addr) && self.in_ram(addr.wrapping_add(1)) {
+            self.fetch_cache.set(Some((self.ram_base, self.ram.len() as u32, 1)));
+            let b = (addr - self.ram_base) as usize;
+            return ((self.ram[b] as u16) | ((self.ram[b + 1] as u16) << 8), true);
+        }
+        (self.fetch16(addr), self.is_mapped(addr))
+    }
     fn is_mapped(&self, addr: u32) -> bool {
         // Fast path first (flash/RAM cover all fetches); the full
         // mapped() adds the periph windows + extra-region linear scan.
@@ -494,6 +576,7 @@ impl Memory for FlatMemory {
         }
         self.mapped(addr)
     }
+    #[inline(always)]
     fn read16(&self, addr: u32) -> u16 {
         if is_periph(addr) {
             if self.mpu_deny(addr, 2, false) {
@@ -508,6 +591,7 @@ impl Memory for FlatMemory {
         let hi = self.read8(addr + 1) as u16;
         lo | (hi << 8)
     }
+    #[inline(always)]
     fn read32(&self, addr: u32) -> u32 {
         if is_periph(addr) {
             if self.mpu_deny(addr, 4, false) {
@@ -524,6 +608,7 @@ impl Memory for FlatMemory {
         let b3 = self.read8(addr + 3) as u32;
         b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
     }
+    #[inline(always)]
     fn write8(&mut self, addr: u32, v: u8) {
         if is_periph(addr) {
             if self.mpu_deny(addr, 1, true) {
@@ -562,6 +647,7 @@ impl Memory for FlatMemory {
             crate::system::pend_bus_fault(addr, false);
         }
     }
+    #[inline(always)]
     fn write16(&mut self, addr: u32, v: u16) {
         if is_periph(addr) {
             if self.mpu_deny(addr, 2, true) {
@@ -577,6 +663,7 @@ impl Memory for FlatMemory {
         self.write8(addr, (v & 0xFF) as u8);
         self.write8(addr + 1, (v >> 8) as u8);
     }
+    #[inline(always)]
     fn write32(&mut self, addr: u32, v: u32) {
         if is_periph(addr) {
             if self.mpu_deny(addr, 4, true) {

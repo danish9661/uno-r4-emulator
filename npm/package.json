@@ -1,0 +1,49 @@
+{
+  "name": "@danish9661/uno-r4-emulator",
+  "version": "0.2.0",
+  "description": "Arduino UNO R4 (RA4M1) emulator: Minima board engine + UNO R4 WiFi dual-engine session (RA4M1 + ESP32-S3 coprocessor in separate workers, quantum-synced)",
+  "type": "module",
+  "main": "./js/index.js",
+  "module": "./js/index.js",
+  "types": "./pkg/uno_r4_minima_wasm.d.ts",
+  "exports": {
+    ".": "./js/index.js",
+    "./minima": "./pkg/uno_r4_minima_wasm.js",
+    "./worker/ra": "./js/ra-worker.js",
+    "./worker/s3": "./js/s3-worker.js",
+    "./modem": "./js/modem.js",
+    "./matrix": "./js/matrix.js",
+    "./gateway-node": "./js/gateway-node.js",
+    "./rpc": "./js/rpc.js",
+    "./pacing": "./js/pacing.js",
+    "./pkg/*": "./pkg/*",
+    "./fw/*": "./fw/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "js/",
+    "pkg/",
+    "fw/",
+    "README.md",
+    "LICENSE*"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/modem.test.mjs test/pace.test.mjs test/session.test.mjs",
+    "test:wifi": "node --test test/wifi.test.mjs",
+    "speed-gate": "node scripts/speed-gate.mjs"
+  },
+  "peerDependencies": {
+    "esp32sim": "0.4.0"
+  },
+  "peerDependenciesMeta": {
+    "esp32sim": { "optional": true }
+  },
+  "dependencies": {},
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/danish9661/uno-r4-emulator.git"
+  },
+  "keywords": ["arduino", "uno-r4", "ra4m1", "esp32-s3", "emulator", "wasm", "cortex-m4"],
+  "license": "SEE LICENSE IN README.md"
+}

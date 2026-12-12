@@ -53,8 +53,10 @@ impl Mpu {
             return false;
         }
         if size >= 256 {
-            let sub = size / 8;
-            if ((rasr >> 8) & 0xFF) >> ((a - base) / sub) & 1 != 0 {
+            // Subregion index without division: sub = size/8 is a power
+            // of two (2^(sizef-2)), so shift == divide. Identical bits.
+            let sub_idx = ((a - base) >> (sizef - 2)) & 7;
+            if ((rasr >> 8) & 0xFF) >> sub_idx & 1 != 0 {
                 return false;
             }
         }
@@ -143,6 +145,12 @@ impl Mpu {
         if hfnmi && self.ctrl & 0x2 == 0 {
             return None;
         }
+        // Fast path: bytes inside one 32B block share region eligibility
+        // (regions are >=32B aligned; subregions are >=32B), so one
+        // byte_allowed verdict covers the whole access.
+        if size > 1 && (addr & 31) + size <= 32 {
+            return if self.byte_allowed(addr, write, exec, priv_) { None } else { Some(exec) };
+        }
         for i in 0..size {
             if !self.byte_allowed(addr.wrapping_add(i), write, exec, priv_) {
                 return Some(exec);
@@ -167,6 +175,7 @@ impl Peripheral for Mpu {
     }
 
     fn write(&mut self, _sys: &System, offset: u32, value: u32) {
+        crate::system::bump_mpu_gen();
         match offset {
             0x4 => {
                 self.ctrl = value & 0x7;

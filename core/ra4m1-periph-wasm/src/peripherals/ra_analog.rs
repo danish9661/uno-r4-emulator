@@ -106,6 +106,14 @@ impl RaDac {
     pub fn new() -> Option<Box<dyn Peripheral>> {
         Some(Box::new(Self { dadr: [0; 2], dacr: 0 }))
     }
+    /// DAC12 output for component pins (A0 = ch0, A1 = ch1 on UNO R4):
+    /// `[value12, enabled]` where enabled is the DACR DAOE bit for the
+    /// channel. The Renesas core routes `analogWrite(A0/A1)` here (not
+    /// GPT PWM), so runners must read the DAC to see those pins move.
+    pub fn output(&self, ch: u8) -> (u16, bool) {
+        let i = (ch as usize).min(1);
+        (self.dadr[i], self.dacr & (1 << i) != 0)
+    }
 }
 
 impl Peripheral for RaDac {

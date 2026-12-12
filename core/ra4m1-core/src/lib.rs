@@ -91,6 +91,38 @@ pub fn get_next_pending_interrupt() -> i32 {
 }
 
 /// Inject a received byte into the SCI UART at the given base address.
+/// Drain one SCI channel's TX bytes since last call (byte-exact,
+/// including >=0x80; the legacy string console mangles those and
+/// mixes channels). `base` = SCI0 0x40070000 + ch*0x20; the WiFi
+/// variant's ESP32-S3 modem link is SCI1 = 0x40070020.
+#[wasm_bindgen]
+pub fn sci_take_tx(base: u32) -> Vec<u8> {
+    for slot in sys().p.peripherals.iter() {
+        if slot.start != base { continue; }
+        let mut b = match slot.peripheral.try_borrow_mut() {
+            Ok(b) => b,
+            Err(_) => return Vec::new(),
+        };
+        if let Some(u) = b.as_any_mut().downcast_mut::<peripherals::ra_sci::RaSci>() {
+            return u.take_tx();
+        }
+        return Vec::new();
+    }
+    Vec::new()
+}
+
+/// DAC12 analog-output poll for the DAC-equipped pins (A0 = ch0,
+/// A1 = ch1): `[value12, enabled]` (enabled = DACR DAOE bit). The
+/// Renesas core routes `analogWrite(A0/A1)` to DAC12, not GPT PWM.
+/// Empty vector when the DAC model is absent.
+#[wasm_bindgen]
+pub fn dac_poll(channel: u8) -> Vec<u32> {
+    with_periph::<peripherals::ra_analog::RaDac>(crate::ra4m1::DAC_BASE, |u| {
+        let (v, en) = u.output(channel);
+        vec![v as u32, en as u32]
+    })
+}
+
 #[wasm_bindgen]
 pub fn uart_rx_byte(addr: u32, byte: u8) -> bool {
     sys().p.rx_byte(&*sys(), addr, byte)

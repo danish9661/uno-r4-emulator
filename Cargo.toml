@@ -2,3 +2,9 @@
 members = ["wasm-minima", "crates/wifi-link", "core/ra4m1-core"]
 exclude = ["core/ra4m1-periph-wasm", "wasm-wifi"]
 resolver = "2"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = "fat"
+codegen-units = 1

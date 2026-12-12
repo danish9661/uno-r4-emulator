@@ -36,6 +36,7 @@ fn sci_events(hw_ch: u8) -> (u32, u32) {
 pub struct RaSci {
     regs: [u8; 0x40],
     rx_buf: Vec<u8>,
+    tx_capture: Vec<u8>,
     rxi_event: u32, txi_event: u32,
     base: u32,
 }
@@ -48,8 +49,15 @@ impl RaSci {
         regs[0x03] = 0xFF; // TDR reset
         regs[0x04] = 0x84; // SSR TDRE+TEND
         let base = SCI_BASE + (hw_ch as u32) * 0x20;
-        Some(Box::new(Self { regs, rx_buf: Vec::new(), rxi_event: rxi, txi_event: txi, base }))
+        Some(Box::new(Self { regs, rx_buf: Vec::new(), tx_capture: Vec::new(), rxi_event: rxi, txi_event: txi, base }))
     }
+
+    /// Drain this channel's own TX bytes (byte-exact, including
+    /// >=0x80; the legacy global console String mangles those and
+    /// mixes all SCI channels). This is the coprocessor-link tap:
+    /// the WiFi variant's modem UART (SCI1) bytes reach the ESP32-S3
+    /// worker through here without touching guest state.
+    pub fn take_tx(&mut self) -> Vec<u8> { std::mem::take(&mut self.tx_capture) }
 
     fn scr(&self) -> u8 { self.regs[0x02] }
     fn ssr(&self) -> u8 { self.regs[0x04] }
@@ -64,6 +72,11 @@ impl RaSci {
         let rx_ready = if ssr & (1 << 6) != 0 { 1 } else { 0 };
         vec![tx_ready, rx_ready, self.regs[0x05] as u32]
     }
+    /// FIFO mode select (FCR.FM). With FM=1 the data path moves to
+    /// FTDRHL/FRDRHL + FDR counts (FSP uses both in FIFO configs);
+    /// with FM=0 the classic TDR/RDR path below applies.
+    fn fifo_mode(&self) -> bool { self.regs[0x14] & 1 != 0 }
+
     /// Clock-synchronous mode (SMR.CM): with SPMR.SSE this is simple-SPI.
     fn spi_mode(&self) -> bool { self.regs[0x00] & 0x80 != 0 }
 
@@ -101,6 +114,7 @@ impl RaSci {
                         self.update_irq(sys);
                     }
                 } else {
+                    self.tx_capture.push(v);
                     get_uart_output().lock().unwrap().push(v as char);
                     self.set_ssr(self.ssr() | 0xC0);
                     self.update_irq(sys);
@@ -108,6 +122,29 @@ impl RaSci {
             }
             0x02 => {
                 self.regs[0x02] = v;
+                self.update_irq(sys);
+            }
+            0x14 => {
+                // FCR low byte: FM b0, RFRST b1 + TFRST b2 are reset
+                // STROBES on silicon (read back 0); FSP's R_SCI_UART_Open
+                // writes them with FM=1 then verify-reads expecting the
+                // strobes gone — retaining them spins the verify loop
+                // forever (proven live on the WiFi variant's SCI1 open).
+                // RFRST also flushes the RX FIFO.
+                if v & 0x02 != 0 {
+                    self.rx_buf.clear();
+                    self.set_ssr(self.ssr() & !(1 << 6));
+                }
+                self.regs[idx as usize] = v & !0x06;
+            }
+            0x0E if self.fifo_mode() && !self.spi_mode() => {
+                // FTDRHL (FIFO TX register, low byte = TDAT[7:0]):
+                // FSP's TXI ISR pushes bytes here in FIFO mode with
+                // 0xFE00 in the high half. Transmits exactly like TDR.
+                self.regs[0x0E] = v;
+                self.tx_capture.push(v);
+                get_uart_output().lock().unwrap().push(v as char);
+                self.set_ssr(self.ssr() | 0xC0);
                 self.update_irq(sys);
             }
             0x04 => {
@@ -139,7 +176,24 @@ impl Peripheral for RaSci {
         }
         // RDR (0x05) lives in pack at offset 0x04: drain one byte per pack read
         // that includes it, matching polled-firmware behavior.
-        let pack = u32::from_le_bytes([self.regs[o], self.regs[o+1], self.regs[o+2], self.regs[o+3]]);
+        // FIFO-mode read overlays (see fifo_mode): FRDRHL reads pop
+        // the RX queue; FDR reports counts (TX always 0: instant drain).
+        let mut pack_bytes = [self.regs[o], self.regs[o+1], self.regs[o+2], self.regs[o+3]];
+        if self.fifo_mode() {
+            if o == 0x10 {
+                let b = if self.rx_buf.is_empty() { 0 } else { self.rx_buf.remove(0) };
+                pack_bytes[0] = b;
+                pack_bytes[1] = 0;
+                if self.rx_buf.is_empty() {
+                    self.set_ssr(self.ssr() & !(1 << 6));
+                }
+            } else if o == 0x14 {
+                let fdr = ((self.rx_buf.len().min(31)) as u16) | ((0u16) << 8);
+                pack_bytes[2] = (fdr & 0xFF) as u8;
+                pack_bytes[3] = (fdr >> 8) as u8;
+            }
+        }
+        let pack = u32::from_le_bytes(pack_bytes);
         pack
     }
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
@@ -153,6 +207,18 @@ impl Peripheral for RaSci {
             if idx >= self.regs.len() { continue; }
             if byte_offset as usize + i >= 4 { continue; } // cross-word tail lives in next word
             let v = ((value >> (8 * (byte_offset as usize + i))) & 0xFF) as u8;
+            // FIFO-mode TX data path: FTDRHL halfword writes (low byte
+            // is TDAT[7:0]) and FTDRL byte writes both transmit. FSP's
+            // TXI ISR uses the byte form; R_SCI_UART_Write the halfword.
+            if self.fifo_mode() && !self.spi_mode()
+                && ((idx == 0x0E && size >= 2) || (idx == 0x0F && size == 1)) {
+                self.regs[idx] = v;
+                self.tx_capture.push(v);
+                get_uart_output().lock().unwrap().push(v as char);
+                self.set_ssr(self.ssr() | 0xC0);
+                self.update_irq(sys);
+                continue;
+            }
             // Handle RDR write (normally read-only): store, no side-effect.
             if idx == 0x05 && !(byte_offset == 0 && size == 4) {
                 self.regs[idx] = v;

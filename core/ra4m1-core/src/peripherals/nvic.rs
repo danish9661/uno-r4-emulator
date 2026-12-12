@@ -120,6 +120,11 @@ impl Nvic {
 
     /// True iff a pending exception can actually be taken: system exceptions
     /// always can, external IRQs only when the ISER bit is set.
+    /// Cheap raw-pending test for the CPU run loop's per-instruction
+    /// delivery gate (select_pending does the full priority walk only
+    /// when this is true). Semantics unchanged.
+    pub fn any_pending(&self) -> bool { self.pending != 0 }
+
     pub fn has_pending(&self) -> bool {
         self.next_deliverable_pending().is_some()
     }

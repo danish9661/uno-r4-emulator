@@ -119,6 +119,18 @@ pub struct Cpu {
     /// rule — an ISR running means a later WFE must not nap). Single-core,
     /// so no cross-core event fabric is needed.
     pub event_register: bool,
+    /// Fetch-XN page cache: (config gen, context flags, page) -> allow.
+    /// MPU config writes bump the generation (system::bump_mpu_gen), so
+    /// a hit is always against current regions/context. Sequential
+    /// fetches (the overwhelmingly common case) skip the per-instr
+    /// mpu_check slot walk entirely.
+    xn_cache_key: u32,
+    xn_cache_page: u32,
+    xn_cache_allow: bool,
+    /// Last (SP, SPSEL) pair synced to the inactive stack bank; the
+    /// per-instr bank sync is a no-op write while both are unchanged.
+    last_sp_sync: u32,
+    last_spsel_sync: bool,
 }
 
 impl Cpu {
@@ -150,6 +162,11 @@ impl Cpu {
             deliver_irqs: false,
             sleeping: false,
             event_register: false,
+            xn_cache_key: u32::MAX,
+            xn_cache_page: 0,
+            xn_cache_allow: true,
+            last_sp_sync: 0,
+            last_spsel_sync: false,
         }
     }
     pub fn reset(&mut self, sp: u32, pc: u32) {
@@ -360,7 +377,7 @@ impl Cpu {
     /// that). A blocked HardFault is lockup: loud halt. With delivery off
     /// everything halts loudly (polling firmware never raises).
     /// `pub(crate)` for the thumb decoder's SVC/NOCP arms.
-    pub(crate) fn raise_sync(&mut self, sys: &WasmSystem, mem: &mut dyn Memory, irq: i32) {
+    pub(crate) fn raise_sync<M: Memory>(&mut self, sys: &WasmSystem, mem: &mut M, irq: i32) {
         if !self.deliver_irqs {
             self.fault = Some(CpuFault { pc: self.regs.r[15] & !1, op1: 0xDEAD, op2: 0, len: 2 });
             return;
@@ -398,7 +415,7 @@ impl Cpu {
     /// vector table (via VTOR), set EXC_RETURN. Works for system exceptions
     /// (negative irq) and external IRQs, thread or nested (an IRQ taken in
     /// handler mode runs on MSP and returns via F1 to the outer handler).
-    pub fn take_exception(&mut self, sys: &WasmSystem, mem: &mut dyn Memory, irq: i32) {
+    pub fn take_exception<M: Memory>(&mut self, sys: &WasmSystem, mem: &mut M, irq: i32) {
         let vector = (16 + irq) as u32;
         // Bank the thread stack, then run the handler on MSP. The frame
         // goes onto the CURRENT stack (PSP if thread+PSP, else MSP) — this
@@ -560,10 +577,10 @@ impl Cpu {
     /// (with fault recorded) for unsupported values. On a return that
     /// leaves a pendable exception ready, tail-chains straight into it
     /// instead of unstacking (the frame is reused, like silicon).
-    pub fn exception_return(
+    pub fn exception_return<M: Memory>(
         &mut self,
         sys: &WasmSystem,
-        mem: &mut dyn Memory,
+        mem: &mut M,
         exc: u32,
         pc: u32,
     ) -> bool {
@@ -840,10 +857,10 @@ impl Cpu {
     /// stacking, no unstacking): push fresh nesting state, point at the new
     /// handler, and set LR for the frame's eventual owner (outer handler
     /// via F1, else the thread stack the frame came from).
-    fn enter_chained(
+    fn enter_chained<M: Memory>(
         &mut self,
         sys: &WasmSystem,
-        mem: &mut dyn Memory,
+        mem: &mut M,
         irq: i32,
         to_psp: bool,
         fp_ext: bool,
@@ -907,7 +924,7 @@ impl Cpu {
     /// Raise a bus fault: latch BFSR (PRECISERR for data, IACCVIOL for
     /// fetch) + BFARVALID + BFAR, then route by SHCSR.BUSFAULTENA
     /// (default escalates to HardFault).
-    fn raise_bus(&mut self, sys: &WasmSystem, mem: &mut dyn Memory, addr: u32, exec: bool) {
+    fn raise_bus<M: Memory>(&mut self, sys: &WasmSystem, mem: &mut M, addr: u32, exec: bool) {
         let bfsr = if exec { (1 << 8) | (1 << 15) } else { (1 << 9) | (1 << 15) };
         let cfsr = sys.p.read(sys, 0xE000ED28, 4);
         sys.p.write(sys, 0xE000ED28, 4, cfsr | bfsr);
@@ -923,7 +940,7 @@ impl Cpu {
     /// priority gating/escalation runs through raise_sync. With delivery
     /// off this is a loud CPU halt like SVC/NOCP. Any stale deferred fault
     /// is discarded first (a synchronous raise supersedes it).
-    fn raise_memmanage(&mut self, sys: &WasmSystem, mem: &mut dyn Memory, addr: u32, exec: bool) {
+    fn raise_memmanage<M: Memory>(&mut self, sys: &WasmSystem, mem: &mut M, addr: u32, exec: bool) {
         let _ = crate::system::take_mpu_fault();
         let (bits, mar) = if exec {
             (1 << 0, Some(addr)) // IACCVIOL + MMARVALID
@@ -936,7 +953,7 @@ impl Cpu {
         self.raise_sync(sys, mem, irq);
     }
 
-    pub fn run(&mut self, sys: &WasmSystem, mem: &mut dyn Memory, budget: u32) -> u32 {
+    pub fn run<M: Memory>(&mut self, sys: &WasmSystem, mem: &mut M, budget: u32) -> u32 {
         let mut done = 0;
         // Publish executed-instruction progress to the shared virtual clock
         // in small chunks, so model reads mid-step (polled timer counters,
@@ -952,38 +969,58 @@ impl Cpu {
             if self.sleeping {
                 break;
             }
-            // Deferred MPU data fault from the previous instruction (see
-            // mem.rs): raise before fetching the next one. Takes precedence
-            // over new interrupt delivery (the fault is older).
-            if let Some((addr, exec)) = crate::system::take_mpu_fault() {
-                self.raise_memmanage(sys, mem, addr, exec);
-                // raise_memmanage either takes an exception (continues
-                // below) or records a loud halt (breaks next check).
-                if self.fault.is_some() {
-                    break;
+            // Deferred faults (MPU/align/bus) from the previous
+            // instruction: gate on one combined flag load; the takes
+            // themselves stay in priority order (mpu > align > bus).
+            if crate::system::fault_any_pending() {
+                // Deferred MPU data fault from the previous instruction (see
+                // mem.rs): raise before fetching the next one. Takes precedence
+                // over new interrupt delivery (the fault is older).
+                if let Some((addr, exec)) = crate::system::take_mpu_fault() {
+                    self.raise_memmanage(sys, mem, addr, exec);
+                    // raise_memmanage either takes an exception (continues
+                    // below) or records a loud halt (breaks next check).
+                    if self.fault.is_some() {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            // Same channel for CCR.UNALIGN_TRP: latch UNALIGNED and raise
-            // through the UsageFault/HardFault routing (UsageFaults carry
-            // no fault address register, so only presence matters).
-            if crate::system::take_align_fault().is_some() {
-                let cfsr = sys.p.read(sys, 0xE000ED28, 4);
-                sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 24));
-                self.raise_sync(sys, mem, Self::usage_target(sys));
-                if self.fault.is_some() {
-                    break;
+                // Same channel for CCR.UNALIGN_TRP: latch UNALIGNED and raise
+                // through the UsageFault/HardFault routing (UsageFaults carry
+                // no fault address register, so only presence matters).
+                if crate::system::take_align_fault().is_some() {
+                    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+                    sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 24));
+                    self.raise_sync(sys, mem, Self::usage_target(sys));
+                    if self.fault.is_some() {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            // Deferred wild access (data path, or a straddling/o2 fetch the
-            // pre-check below could not see): raise with the latched class.
-            if let Some((addr, exec)) = crate::system::take_bus_fault() {
-                self.raise_bus(sys, mem, addr, exec);
-                if self.fault.is_some() {
-                    break;
+                // Deferred wild access (data path, or a straddling/o2 fetch the
+                // pre-check below could not see): raise with the latched class.
+                if let Some((addr, exec)) = crate::system::take_bus_fault() {
+                    self.raise_bus(sys, mem, addr, exec);
+                    if self.fault.is_some() {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
+                let pc = self.regs.r[15] & !1;
+                if TRACE_ON.load(Ordering::Relaxed) {
+                    TRACE_BUF.lock().unwrap().push(pc);
+                }
+                // Precise bus fault on a wild fetch: raise before executing
+                // anything (a deferred dummy-NOP would advance PC and let the
+                // re-fault clobber BFAR).
+                if !mem.is_mapped(pc) {
+                    self.raise_bus(sys, mem, pc, true);
+                    if self.fault.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                crate::system::fault_any_recompute();
             }
             let pc = self.regs.r[15] & !1;
             if TRACE_ON.load(Ordering::Relaxed) {
@@ -992,21 +1029,34 @@ impl Cpu {
             // Precise bus fault on a wild fetch: raise before executing
             // anything (a deferred dummy-NOP would advance PC and let the
             // re-fault clobber BFAR).
-            if !mem.is_mapped(pc) {
+            let (op, mapped) = mem.fetch16_checked(pc);
+            if !mapped {
                 self.raise_bus(sys, mem, pc, true);
                 if self.fault.is_some() {
                     break;
                 }
                 continue;
             }
-            let op = mem.fetch16(pc);
             let l = thumb::len(op);
             // Precise instruction-fetch XN check (MPU-enabled only; state
             // is clean here so violations raise synchronously, unlike the
             // deferred data path). Covers both halfwords of wide insns.
-            if crate::system::is_mpu_enabled() {
-                let bad = sys.p.mpu_check(pc, 2, false, true).is_some()
-                    || (l == 4 && sys.p.mpu_check(pc.wrapping_add(2), 2, false, true).is_some());
+            {
+                let key = crate::system::ctx_key();
+                if key & 1 != 0 {
+                let page = pc >> 5;
+                let bad = if self.xn_cache_key == key && self.xn_cache_page == page {
+                    !self.xn_cache_allow
+                } else {
+                    let b = sys.p.mpu_check(pc, 2, false, true).is_some()
+                        || (l == 4 && sys.p.mpu_check(pc.wrapping_add(2), 2, false, true).is_some());
+                    if (pc & 31) <= 29 {
+                        self.xn_cache_key = key;
+                        self.xn_cache_page = page;
+                        self.xn_cache_allow = !b;
+                    }
+                    b
+                };
                 if bad {
                     self.raise_memmanage(sys, mem, pc, true);
                     if self.fault.is_some() {
@@ -1014,7 +1064,7 @@ impl Cpu {
                     }
                     continue;
                 }
-            }
+            }}
             let ok = if l == 2 {
                 thumb::exec16(self, sys, mem, op, pc)
             } else {
@@ -1028,8 +1078,8 @@ impl Cpu {
                 break;
             }
             done += 1;
-            if done & 15 == 0 {
-                crate::system::INSTRUCTION_COUNT.fetch_add(16u64, Ordering::Relaxed);
+            if done & 63 == 0 {
+                crate::system::INSTRUCTION_COUNT.fetch_add(64u64, Ordering::Relaxed);
                 // Exact-phase advance for GPTs feeding DMAC links (see
                 // dmac_listened_gpt): event edges are discovered here,
                 // not only at coarse driver ticks, so deferred DMA units
@@ -1056,10 +1106,15 @@ impl Cpu {
             // (ipsr != 0) is skipped: take_exception/exception_return manage
             // the banks explicitly there, and r13 == MSP throughout.
             if self.ipsr == 0 {
-                if self.regs.control & 2 != 0 {
-                    self.regs.psp = self.regs.r[13];
-                } else {
-                    self.regs.msp = self.regs.r[13];
+                let spsel = self.regs.control & 2 != 0;
+                if self.regs.r[13] != self.last_sp_sync || spsel != self.last_spsel_sync {
+                    self.last_sp_sync = self.regs.r[13];
+                    self.last_spsel_sync = spsel;
+                    if spsel {
+                        self.regs.psp = self.regs.r[13];
+                    } else {
+                        self.regs.msp = self.regs.r[13];
+                    }
                 }
             }
             self.cycles += 1;
@@ -1070,7 +1125,7 @@ impl Cpu {
             // is exact, so the mid-`str` PENDSVSET hazard of AGENTS.md §9
             // cannot occur — the store completes, PC advances, then we
             // stack the next PC.)
-            if self.deliver_irqs {
+            if self.deliver_irqs && sys.p.nvic.borrow().any_pending() {
                 if let Some(irq) = self.select_pending(sys) {
                     // Bind first: `if let` would extend the borrow_mut guard
                     // through the body and take_exception would re-borrow.
@@ -1079,7 +1134,7 @@ impl Cpu {
                 }
             }
         }
-        crate::system::INSTRUCTION_COUNT.fetch_add((done & 15) as u64, Ordering::Relaxed);
+        crate::system::INSTRUCTION_COUNT.fetch_add((done & 63) as u64, Ordering::Relaxed);
         done
     }
 }

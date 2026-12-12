@@ -304,6 +304,81 @@ mod tests {
 
 
 
+
+
+
+    #[test]
+    fn ra4m1_map_sci_fifo_mode() {
+        let _g = RA_BOOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = crate::system::WasmSystem::new_ra4m1();
+        crate::init_for_test(sys);
+        let sys = crate::sys();
+        let base = SCI0_BASE + 0x20; // SCI1 (WiFi modem channel)
+        // FCR.FM=1 (FIFO mode), as FSP programs it in FIFO configs.
+        sys.p.write(sys, base + 0x14, 1, 0x01);
+        // FTDRHL push (FSP TXI ISR form: data | 0xFE00) transmits 'A'.
+        sys.p.write(sys, base + 0x0E, 2, 0xFE41);
+        assert_eq!(crate::sci_take_tx(base), vec![0x41]);
+        // FTDRL (+0x0F) byte-wise pushes (TXI ISR form) also transmit.
+        sys.p.write(sys, base + 0x0F, 1, 0x42);
+        assert_eq!(crate::sci_take_tx(base), vec![0x42]);
+        // RX: inject, FDR reports R=1, FRDRHL pops the byte, FDR -> 0.
+        assert!(crate::peripherals::ra_sci::sci_rx_inject(sys, base, 0x5A));
+        let fdr = (sys.p.read(sys, base + 0x16, 2) & 0x1F) as u32;
+        assert_eq!(fdr, 1);
+        let rx = sys.p.read(sys, base + 0x10, 2) & 0xFF;
+        assert_eq!(rx, 0x5A);
+        let fdr = (sys.p.read(sys, base + 0x16, 2) & 0x1F) as u32;
+        assert_eq!(fdr, 0);
+    }
+
+    #[test]
+    fn ra4m1_map_sci_fcr_strobes_self_clear() {
+        let _g = RA_BOOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = crate::system::WasmSystem::new_ra4m1();
+        crate::init_for_test(sys);
+        let sys = crate::sys();
+        // FSP R_SCI_UART_Open FIFO-mode sequence on SCI1: write FCR =
+        // 0xFF07 (FM + RFRST + TFRST + all triggers), verify-read must
+        // return 0xFF01 (strobes self-cleared) or Open spins forever.
+        sys.p.write(sys, SCI0_BASE + 0x20 + 0x14, 2, 0xFF07);
+        assert_eq!(sys.p.read(sys, SCI0_BASE + 0x20 + 0x14, 2) & 0xFFFF, 0xFF01);
+        // Non-strobe bits retain normally.
+        sys.p.write(sys, SCI0_BASE + 0x20 + 0x14, 2, 0x1231);
+        assert_eq!(sys.p.read(sys, SCI0_BASE + 0x20 + 0x14, 2) & 0xFFFF, 0x1231);
+    }
+
+    #[test]
+    fn ra4m1_map_sci_tx_per_channel() {
+        let _g = RA_BOOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = crate::system::WasmSystem::new_ra4m1();
+        crate::init_for_test(sys);
+        let sys = crate::sys();
+        // SCI1 (WiFi modem link on the WiFi variant): bytes incl >=0x80
+        // land byte-exact in sci_take_tx and do NOT leak into SCI0's tap.
+        sys.p.write(sys, crate::ra4m1::SCI0_BASE + 0x20 + 0x02, 1, 0x20);
+        for b in [0x2Bu8, 0xA5, 0x00, 0xFF] {
+            sys.p.write(sys, crate::ra4m1::SCI0_BASE + 0x20 + 0x03, 1, b as u32);
+        }
+        assert_eq!(crate::sci_take_tx(crate::ra4m1::SCI0_BASE + 0x20), vec![0x2B, 0xA5, 0x00, 0xFF]);
+        assert!(crate::sci_take_tx(crate::ra4m1::SCI0_BASE + 0x20).is_empty(), "drained");
+        assert!(crate::sci_take_tx(crate::ra4m1::SCI0_BASE).is_empty(), "SCI0 untouched");
+    }
+
+    #[test]
+    fn ra4m1_component_dac_poll() {
+        let _g = RA_BOOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sys = crate::system::WasmSystem::new_ra4m1();
+        crate::init_for_test(sys);
+        let sys = crate::sys();
+        sys.p.write(sys, DAC_BASE + 0x00, 4, 0x800); // DADR0
+        sys.p.write(sys, DAC_BASE + 0x02, 4, 0x123); // DADR1
+        assert_eq!(crate::dac_poll(0), vec![0x800, 0], "disabled until DAOE0");
+        sys.p.write(sys, DAC_BASE + 0x04, 4, 0x03); // DAOE0+DAOE1
+        assert_eq!(crate::dac_poll(0), vec![0x800, 1]);
+        assert_eq!(crate::dac_poll(1), vec![0x123, 1]);
+    }
+
     #[test]
     fn ra4m1_map_rtc_ticks_seconds() {
         let _g = RA_BOOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
