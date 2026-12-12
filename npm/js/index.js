@@ -287,8 +287,7 @@ export class UnoR4BoardSession {
 
   /** Inject user RX. Minima: USB-CDC bulk OUT (needs enumeration,
    *  which runs on start) — falls back to SCI Serial1 channel if the
-   *  caller passes {channel:'sci2'}. WiFi: SCI user channel of the
-   *  variant's Serial (SCI2 on the RA4M1 map used by proofs). */
+   *  caller passes {channel:'sci2'}. WiFi: variant Serial is SCI9. */
   injectSerial(data, { channel } = {}) {
     const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
     if (channel === 'sci1' || channel === 'sci2' || channel === 'sci3') {
@@ -299,8 +298,9 @@ export class UnoR4BoardSession {
     } else if (this.variant === 'minima' && !channel) {
       this.ra.postMessage({ type: 'injectSerial', bytes });
     } else {
-      // WiFi user Serial maps to SCI2 in the proven engine paths.
-      this.ra.postMessage({ type: 'injectSci', channel: SCI_SERIAL1, bytes });
+      // WiFi user Serial (_UART1_ on UNOWIFIR4, pins D22/D23) is SCI9
+      // in the FSP config — proven by trace (SCAN-BEGIN lands on sci9).
+      this.ra.postMessage({ type: 'injectSci', channel: 9, bytes });
     }
   }
 
