@@ -104,8 +104,14 @@ user sketches always target the RA4M1 only.
   and friends, in the exact wire grammar the guest parser expects
   (sized `+CMD: <len>|<bytes>OK` form for scan/receive). Proven
   end-to-end with a compiled WiFiS3 sketch: scan → connect → HTTP GET
-  against a local server (`npm/test/wifi.test.mjs`). TLS, server
-  sockets and BLE HCI passthrough answer `ERROR` (⏳).
+  against a local server (`npm/test/wifi.test.mjs`). TLS
+  (`+SSL*`, incl. SETCAROOT discard) and `WiFiServer`
+  (`+BEGINSERVER/+SERVERAVAILABLE/+SERVERWRITE/+SERVEREND`) are
+  implemented in the modem + gateways (Node: real `tls.connect` /
+  `net.createServer` accept model, live-tested; browser: HTTPS fetch,
+  listen unsupported). BLE HCI (`+HCI*`) routes to esp32sim
+  `esp32sim_ble_hci_*` exports (bridge build only; plain build
+  answers `ERROR`).
 
 ## Dual-engine architecture (as built)
 
@@ -143,8 +149,15 @@ user sketches always target the RA4M1 only.
 ## Known limitations / remaining work
 
 - CAN FD: N/A by silicon (RA4M1 is CAN 2.0B; see above). Classic CAN 2.0B is proven.
-- TLS (`WiFiSSLClient`), `WiFiServer` sockets, BLE HCI passthrough:
-  modem answers `ERROR` (⏳).
+- TLS live cell (local self-signed server through modem+NodeGateway)
+  PASS; browser HTTPS-fetch path implemented, browser cell pending.
+- BLE HCI live cell blocked on a named artifact: HCI forwarding needs
+  the guest **application ELF** (`esp32sim_ble_virtual` locates
+  controller symbols in it; probed live: bridge wasm instantiates,
+  `esp32sim_ble_forward(1)` rc=0 pre-boot, but forwarding installs
+  only with that ELF — the S3 ROM ELF is rejected rc=1). The needed
+  artifact is the Arduino UNO R4 WiFi S3 coprocessor firmware ELF,
+  shipped by neither ArduinoCore-renesas 1.6.0 nor esp32sim.
 - S3 coprocessor firmware image: none exists in the pinned pair
   (above); modem endpoint is the JS model until Arduino publishes
   the image, at which point it loads via `s3Firmware`.
