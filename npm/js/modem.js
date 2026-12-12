@@ -116,9 +116,17 @@ export class WifiS3ModemServer {
       this.payloadExpect = 0; this.payloadFor = null;
       this.busy = true;
       this.track((async () => {
+        if (this.payloadUdp) {
+          const st = this.sockState(sock);
+          st.txBuf.push(payload);
+          st.txLen += payload.length;
+          if (st.txLen > MODEM_LIMITS.maxPayload) { st.txBuf = []; st.txLen = 0; this.onTx(err(), pReqV); }
+          else this.onTx(u8(`OK${CRLF}`), pReqV);
+          return;
+        }
         try { await this.ops.send(sock, payload); this.onTx(u8(`OK${CRLF}`), pReqV); }
         catch { this.onTx(err(), pReqV); }
-      })().finally(() => { this.busy = false; this.pump(); }));
+      })().finally(() => { this.busy = false; this.payloadUdp = false; this.pump(); }));
       return;
     }
     let nl = -1;
@@ -160,8 +168,29 @@ export class WifiS3ModemServer {
   replyErr(reqV) { this.onTx(err(), reqV); }
 
   sockState(sock) {
-    if (!this.sockets.has(sock)) this.sockets.set(sock, { host: '', port: 0, rx: new Uint8Array(0) });
+    if (!this.sockets.has(sock)) {
+      this.sockets.set(sock, {
+        host: '', port: 0, rx: new Uint8Array(0),
+        udp: null, txBuf: [], txLen: 0, txDest: null
+      });
+    }
     return this.sockets.get(sock);
+  }
+
+  udpState(sock) {
+    const st = this.sockState(sock);
+    if (!st.udp) st.udp = { queue: [], current: null, offset: 0, localPort: 0, localAddr: '' };
+    return st.udp;
+  }
+
+  async udpNext(sock) {
+    const u = this.udpState(sock);
+    if (u.current) return u.current;
+    const pkt = await this.ops.udpPoll(sock);
+    if (!pkt) return null;
+    u.current = { data: new Uint8Array(pkt.data), ip: pkt.ip || '0.0.0.0', port: pkt.port || 0 };
+    u.offset = 0;
+    return u.current;
   }
 
   async handleLine(line, reqV) {
@@ -221,6 +250,118 @@ export class WifiS3ModemServer {
           this.sockState(sock);
           this.reply(cmd, String(sock), reqV); evt({ op: 'beginClient', sock }); break;
         }
+        case 'UDPBEGIN': case 'UDPBEGINMULTI': {
+          if (this.sockets.size >= MODEM_LIMITS.maxSockets) { this.replyErr(reqV); evt({ op: 'udp-sockets-full' }); break; }
+          const sock = this.nextSock++;
+          const port = parseInt(args[0], 10);
+          const addr = args[1] || '';
+          const good = await this.ops.udpBegin(sock, port, addr);
+          if (good) {
+            const u = this.udpState(sock);
+            u.localPort = port; u.localAddr = addr;
+            this.reply(cmd, String(sock), reqV);
+          } else this.replyErr(reqV);
+          evt({ op: 'udpBegin', sock, port }); break;
+        }
+        case 'UDPSTOP': {
+          const sock = parseInt(args[0], 10);
+          await this.ops.udpClose(sock).catch(() => {});
+          this.sockets.delete(sock);
+          this.reply(cmd, '', reqV); evt({ op: 'udpStop', sock }); break;
+        }
+        case 'UDPBEGINPACKETIP': {
+          const [sock, port, ip] = [parseInt(args[0], 10), parseInt(args[1], 10), args[2]];
+          this.sockState(sock).txDest = { host: ip, port };
+          this.reply(cmd, '', reqV); evt({ op: 'udpBeginPacket', sock, ip, port }); break;
+        }
+        case 'UDPBEGINPACKETADD': {
+          const [sock, port, host] = [parseInt(args[0], 10), parseInt(args[1], 10), args[2]];
+          this.sockState(sock).txDest = { host, port };
+          this.reply(cmd, '', reqV); evt({ op: 'udpBeginPacket', sock, host, port }); break;
+        }
+        case 'BEGINPACKETMULTI': {
+          const sock = parseInt(args[0], 10);
+          const st = this.sockState(sock);
+          const addr = st.udp ? st.udp.localAddr : '';
+          st.txDest = { host: addr, port: st.udp ? st.udp.localPort : 0 };
+          this.reply(cmd, '', reqV); evt({ op: 'udpBeginMulticastPacket', sock }); break;
+        }
+        case 'UDPENDPACKET': {
+          const sock = parseInt(args[0], 10);
+          const st = this.sockState(sock);
+          const total = st.txLen;
+          const bytes = new Uint8Array(total);
+          let o = 0;
+          for (const c of st.txBuf) { bytes.set(c, o); o += c.length; }
+          st.txBuf = []; st.txLen = 0;
+          const dest = st.txDest;
+          if (!dest) { this.replyErr(reqV); break; }
+          const good = await this.ops.udpSend(sock, dest.host, dest.port, bytes).catch(() => false);
+          if (good) this.reply(cmd, '', reqV); else this.replyErr(reqV);
+          evt({ op: 'udpEndPacket', sock, n: total }); break;
+        }
+        case 'UDPWRITE': {
+          const sock = parseInt(args[0], 10);
+          const size = parseInt(args[1], 10);
+          if (!Number.isFinite(size) || size < 0 || size > MODEM_LIMITS.maxPayload) {
+            this.replyErr(reqV); evt({ op: 'udpWriteTooLarge', sock, size }); break;
+          }
+          this.payloadExpect = size;
+          this.payloadFor = { sock, vtimeUs: reqV };
+          this.payloadUdp = true;
+          evt({ op: 'udpWriteBegin', sock, size }); break;
+        }
+        case 'UDPPARSE': {
+          const sock = parseInt(args[0], 10);
+          const cur = await this.udpNext(sock);
+          this.reply(cmd, cur ? String(cur.data.length - this.udpState(sock).offset) : '0', reqV);
+          evt({ op: 'udpParse', sock, n: cur ? cur.data.length : 0 }); break;
+        }
+        case 'UDPAVAILABLE': {
+          const sock = parseInt(args[0], 10);
+          const cur = await this.udpNext(sock);
+          this.reply(cmd, cur ? String(cur.data.length - this.udpState(sock).offset) : '0', reqV);
+          break;
+        }
+        case 'UDPREAD': {
+          const sock = parseInt(args[0], 10);
+          const size = parseInt(args[1], 10);
+          const u = this.udpState(sock);
+          const cur = await this.udpNext(sock);
+          if (!cur) { this.replySized(cmd, new Uint8Array(0), reqV); break; }
+          const takeN = Math.min(size, cur.data.length - u.offset);
+          const payload = cur.data.subarray(u.offset, u.offset + takeN);
+          u.offset += takeN;
+          if (u.offset >= cur.data.length) u.current = null;
+          this.replySized(cmd, payload, reqV);
+          evt({ op: 'udpRead', sock, n: takeN }); break;
+        }
+        case 'UDPPEEK': {
+          const sock = parseInt(args[0], 10);
+          const u = this.udpState(sock);
+          const cur = await this.udpNext(sock);
+          if (!cur || u.offset >= cur.data.length) this.replyErr(reqV);
+          else this.reply(cmd, String(cur.data[u.offset]), reqV);
+          break;
+        }
+        case 'UDPFLUSH': {
+          const sock = parseInt(args[0], 10);
+          const u = this.udpState(sock);
+          u.queue = []; u.current = null; u.offset = 0;
+          this.reply(cmd, '', reqV); break;
+        }
+        case 'UDPREMOTEIP': {
+          const sock = parseInt(args[0], 10);
+          const cur = await this.udpNext(sock);
+          if (cur) this.reply(cmd, cur.ip, reqV); else this.replyErr(reqV);
+          break;
+        }
+        case 'UDPREMOTEPORT': {
+          const sock = parseInt(args[0], 10);
+          const cur = await this.udpNext(sock);
+          if (cur) this.reply(cmd, String(cur.port), reqV); else this.replyErr(reqV);
+          break;
+        }
         case 'CLIENTCONNECT': case 'CLIENTCONNECTNAME': {
           const [sock, host, port] = [parseInt(args[0], 10), args[1], parseInt(args[2], 10)];
           const good = await this.ops.connect(sock, host, port);
@@ -236,6 +377,7 @@ export class WifiS3ModemServer {
           }
           this.payloadExpect = size;
           this.payloadFor = { sock, vtimeUs: reqV };
+          this.payloadUdp = false;
           // pump() (via handleLine's finally) consumes the payload next.
           evt({ op: 'sendBegin', sock, size }); break;
         }

@@ -28,7 +28,11 @@ function rig(ops = {}) {
       return chunk;
     }),
     close: ops.close || (async () => {}),
-    dns: ops.dns || (async (h) => (h === 'example.test' ? '93.184.216.34' : null))
+    dns: ops.dns || (async (h) => (h === 'example.test' ? '93.184.216.34' : null)),
+    udpBegin: ops.udpBegin || (async () => true),
+    udpPoll: ops.udpPoll || (async () => null),
+    udpSend: ops.udpSend || (async () => true),
+    udpClose: ops.udpClose || (async () => {})
   }, {
     onTx: (bytes, reqV) => out.push({ text: dec.decode(bytes), bytes, reqV }),
     onEvent: (e) => events.push(e)
@@ -133,4 +137,30 @@ test('security: pipelined commands are answered in request order', async () => {
   const dnsAt = body.indexOf('+GETHOSTBYNAME');
   const statusAt = body.indexOf('+GETSTATUS');
   assert.ok(dnsAt >= 0 && statusAt > dnsAt, body);
+});
+
+test('udp: begin/send/parse/read/remote round trip', async () => {
+  const sent = [];
+  let pollN = 0;
+  const { server, text } = rig({
+    udpPoll: async () => (++pollN === 1
+      ? { data: enc.encode('hello-udp'), ip: '10.0.0.9', port: 5353 }
+      : null),
+    udpSend: async (sock, host, port, bytes) => { sent.push({ host, port, text: dec.decode(bytes) }); return true; }
+  });
+  const feed = async (str, v) => { server.feed(enc.encode(str), v); await tick(); };
+  await feed('AT+UDPBEGIN=9999\r\n', 1000);
+  assert.match(text(), /\+UDPBEGIN: 0\r\nOK\r\n/);
+  await feed('AT+UDPBEGINPACKETIP=0,8888,10.0.0.2\r\n', 2000);
+  assert.match(text(), /\+UDPBEGINPACKETIP: \r\nOK\r\n/);
+  server.feed(enc.encode('AT+UDPWRITE=0,5\r\nping!'), 3000);
+  await tick();
+  await feed('AT+UDPENDPACKET=0\r\n', 4000);
+  assert.deepEqual(sent, [{ host: '10.0.0.2', port: 8888, text: 'ping!' }]);
+  await feed('AT+UDPPARSE=0\r\n', 5000);
+  assert.match(text(), /\+UDPPARSE: 9\r\nOK\r\n/);
+  await feed('AT+UDPREAD=0,64\r\n', 6000);
+  assert.ok(text().includes('|hello-udpOK'), text());
+  await feed('AT+UDPREMOTEIP=0\r\n', 7000);
+  assert.match(text(), /\+UDPREMOTEIP: 10\.0\.0\.9/);
 });

@@ -116,7 +116,11 @@ async function init(msg) {
     available: (sock) => rpc('available', sock),
     recv: async (sock, max) => new Uint8Array(await rpc('recv', sock, max)),
     close: (sock) => rpc('close', sock),
-    dns: (host) => rpc('dns', host)
+    dns: (host) => rpc('dns', host),
+    udpBegin: (sock, port, addr) => rpc('udpBegin', sock, port, addr),
+    udpPoll: (sock) => rpc('udpPoll', sock),
+    udpSend: (sock, host, port, bytes) => rpc('udpSend', sock, host, port, new Uint8Array(bytes)),
+    udpClose: (sock) => rpc('udpClose', sock)
   }, {
     mac: msg.mac,
     onTx: (bytes, reqVtimeUs) => send({ type: 'modemTx', bytes, reqVtimeUs }),

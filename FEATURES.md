@@ -42,6 +42,7 @@ proof is marked ⏳ or —.
 | Wi-Fi scan / connect (WiFiS3 modem RPC) | — | ✅ |
 | TCP client over modem RPC (HTTP GET proven) | — | ✅ |
 | DNS lookup over modem RPC | — | ✅ |
+| UDP (WiFiUdp: begin/packet/parse/read) | — | ⏳ |
 | TLS client (`WiFiSSLClient`) | — | ⏳ |
 | Wi-Fi server (`WiFiServer`) | — | ⏳ |
 | BLE (`ArduinoBLE` / HCI passthrough) | — | ⏳ |
@@ -174,3 +175,23 @@ is vendored here.
   release notes; `scripts/build.mjs` reproduces it)
 - esp32sim (peer): workspace 0.4.0, `esp32sim.wasm` sha256 above
 - ArduinoCore-renesas: 1.6.0
+
+## Verification backlog (deferred to ticketed batches)
+
+- Speed gate 2× re-measure in a quiet window (load <2.5): 1× passed
+  repeatedly (0.000…0.013 %/60 s); 2× best +5.09 % under load 4–8
+  (clean-machine raw throughput ~95 MIPS). Gate runs under load ≥4
+  are contention-invalid and must be re-queued, not reported as
+  pace-loop failures.
+- JS suite: 1 failure in the modem/pace/session batch under load —
+  identify (likely session blink timing flake under contention);
+  re-run modem security tests (flood/oversize/order) + new UDP test.
+- WiFi UDP end-to-end cell (compiled WiFiUdp sketch vs local dgram
+  echo server) once the modem UDP implementation is ticket-verified.
+- RAM optimization pass: baselines measured (process RSS: startup
+  59 MB, Minima idle 74 MB, blink 129 MB, WiFi idle 179 MB, WiFi RPC
+  cell 204 MB; constrained-heap 256 MB self-cap run completes at
+  ~284 MB RSS). Remaining: per-slice allocation audit in pump loop.
+- CAN FD: not modelled — missing mechanism is the RA4M1 CANFD mailbox
+  FD payload layout + FSP `r_can_fd` configuration; classic CAN 2.0B
+  is proven. Implementing FD needs register-level proof firmware.

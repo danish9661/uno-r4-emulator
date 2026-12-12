@@ -36,7 +36,7 @@ import { NodeGateway } from './gateway-node.js';
 export { RPC_PROTOCOL, RA_HZ, S3_HZ, SCI_BASE, SCI_MODEM, SCI_SERIAL1 };
 export { PaceController, MatrixDecoder };
 
-const GW_METHODS = new Set(['scan', 'connect', 'send', 'available', 'recv', 'close', 'dns']);
+const GW_METHODS = new Set(['scan', 'connect', 'send', 'available', 'recv', 'close', 'dns', 'udpBegin', 'udpPoll', 'udpSend', 'udpClose']);
 
 const isNode = typeof process !== 'undefined' && !!process.versions?.node && typeof Worker !== 'undefined' ? false
   : typeof process !== 'undefined' && !!process.versions?.node;

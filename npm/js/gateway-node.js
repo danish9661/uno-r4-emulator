@@ -8,6 +8,7 @@
 // empty); `available` returns bytes buffered at the gateway.
 
 import net from 'node:net';
+import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 
 export class NodeGateway {
@@ -17,6 +18,7 @@ export class NodeGateway {
       { ssid: 'open-net', bssid: 'AA:BB:CC:DD:EE:01', rssi: -70, channel: 1, encryption: 'open' }
     ];
     this.sockets = new Map(); // sock -> {net.Socket, buf:[] chunks, len}
+    this.udpSockets = new Map(); // sock -> {dgram.Socket, queue:[], bytes}
   }
 
   async scan() { return this.scanResults; }
@@ -65,8 +67,52 @@ export class NodeGateway {
     const st = this.sockets.get(sock);
     if (st) { try { st.s.destroy(); } catch {} this.sockets.delete(sock); }
   }
+  udpBegin(sock, port, addr) {
+    return new Promise((resolve) => {
+      const type = addr && addr.includes(':') ? 'udp6' : 'udp4';
+      const s = dgram.createSocket({ type, reuseAddr: true });
+      const st = { s, queue: [], bytes: 0 };
+      s.on('message', (data, rinfo) => {
+        // Bounded queue: excess datagrams drop (UDP semantics).
+        if (st.queue.length >= 64 || st.bytes + data.length > 262144) return;
+        st.queue.push({ data: new Uint8Array(data), ip: rinfo.address, port: rinfo.port });
+        st.bytes += data.length;
+      });
+      s.on('error', () => { this.udpSockets.delete(sock); try { s.close(); } catch {} });
+      const timer = setTimeout(() => { try { s.close(); } catch {} resolve(false); }, 5000);
+      s.once('error', () => { clearTimeout(timer); resolve(false); });
+      s.bind(port, addr || undefined, () => {
+        clearTimeout(timer);
+        if (addr && /^(224\.|239\.|ff)/i.test(addr)) {
+          try { s.addMembership(addr); } catch { /* multicast join best-effort */ }
+        }
+        this.udpSockets.set(sock, st);
+        resolve(true);
+      });
+    });
+  }
+  async udpPoll(sock) {
+    const st = this.udpSockets.get(sock);
+    if (!st || !st.queue.length) return null;
+    const pkt = st.queue.shift();
+    st.bytes -= pkt.data.length;
+    return pkt;
+  }
+  udpSend(sock, host, port, bytes) {
+    return new Promise((resolve) => {
+      const st = this.udpSockets.get(sock);
+      if (!st) return resolve(false);
+      st.s.send(Buffer.from(bytes), port, host, (e) => resolve(!e));
+    });
+  }
+  async udpClose(sock) {
+    const st = this.udpSockets.get(sock);
+    if (st) { try { st.s.close(); } catch {} this.udpSockets.delete(sock); }
+  }
   closeAll() {
     for (const st of this.sockets.values()) { try { st.s.destroy(); } catch {} }
     this.sockets.clear();
+    for (const st of this.udpSockets.values()) { try { st.s.close(); } catch {} }
+    this.udpSockets.clear();
   }
 }
