@@ -189,7 +189,14 @@ is vendored here.
 
 - Browser sweeps on :5225 (Minima blink/Serial/ADC/PWM/I2C/SPI/UART/
   DAC cells + WiFi scan/HTTP/LED-matrix cells) and in-browser pace
-  re-verification at 1×/2×. Diagnosis so far (2026-12-12):
+  re-verification at 1×/2×. **Minima cell PASS** (2026-12-12):
+  `UNO_R4_TICK` serial ×N, verdict pass:true — root causes fixed:
+  `isProgrammableBoardType` tokens (board fell back to AVR runner),
+  worker URL origin resolution (nested-worker hang), spec harness
+  (route anchor, evaluate args, persistent-context API). WiFi cell
+  rerun pending (one attempt died on SimulatorPage dynamic-import
+  fetch under load — mount flake, passes when quiet; diag4 proved
+  all route-order/goto variants mount ≤6 s). Diagnosis history:
   app mounts and `OpenHWE2E` appears in ≤5 s with NO route
   interception (diag script), but spec runs registering
   `**/api/**` + `**/api/compile**` handlers time out at readiness
