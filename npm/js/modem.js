@@ -179,7 +179,7 @@ export class WifiS3ModemServer {
 
   udpState(sock) {
     const st = this.sockState(sock);
-    if (!st.udp) st.udp = { queue: [], current: null, offset: 0, localPort: 0, localAddr: '' };
+    if (!st.udp) st.udp = { queue: [], current: null, offset: 0, localPort: 0, localAddr: '', lastRemote: null };
     return st.udp;
   }
 
@@ -190,6 +190,7 @@ export class WifiS3ModemServer {
     if (!pkt) return null;
     u.current = { data: new Uint8Array(pkt.data), ip: pkt.ip || '0.0.0.0', port: pkt.port || 0 };
     u.offset = 0;
+    u.lastRemote = { ip: u.current.ip, port: u.current.port };
     return u.current;
   }
 
@@ -352,14 +353,18 @@ export class WifiS3ModemServer {
         }
         case 'UDPREMOTEIP': {
           const sock = parseInt(args[0], 10);
-          const cur = await this.udpNext(sock);
-          if (cur) this.reply(cmd, cur.ip, reqV); else this.replyErr(reqV);
+          const u = this.udpState(sock);
+          const cur = u.current || (await this.udpNext(sock));
+          const remote = cur ? { ip: cur.ip } : u.lastRemote;
+          if (remote) this.reply(cmd, remote.ip, reqV); else this.replyErr(reqV);
           break;
         }
         case 'UDPREMOTEPORT': {
           const sock = parseInt(args[0], 10);
-          const cur = await this.udpNext(sock);
-          if (cur) this.reply(cmd, String(cur.port), reqV); else this.replyErr(reqV);
+          const u = this.udpState(sock);
+          const cur = u.current || (await this.udpNext(sock));
+          const remote = cur ? { port: cur.port } : u.lastRemote;
+          if (remote) this.reply(cmd, String(remote.port), reqV); else this.replyErr(reqV);
           break;
         }
         case 'CLIENTCONNECT': case 'CLIENTCONNECTNAME': {
