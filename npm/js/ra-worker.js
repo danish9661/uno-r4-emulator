@@ -225,6 +225,7 @@ onPortMessage = (m) => {
         break;
       }
       case 'adc': G.adc_set_channel_value(m.channel, m.value); break;
+      case 'pinInput': if (G.gpio_set_pin_input) G.gpio_set_pin_input(m.pin, m.level); break;
       case 'button': {
         const r = G.gpio_button_press ? G.gpio_button_press(m.line, m.falling) : -1;
         send({ type: 'buttonResult', r });

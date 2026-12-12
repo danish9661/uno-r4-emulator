@@ -305,6 +305,8 @@ export class UnoR4BoardSession {
   }
 
   setAnalog(channel, value14) { this.ra.postMessage({ type: 'adc', channel, value: value14 }); }
+  /** Drive a digital input level (PIDR): pin = Arduino D/A number. */
+  setPinInput(pin, level) { this.ra.postMessage({ type: 'pinInput', pin, level: !!level }); }
   buttonPress(line, falling = true) { this.ra.postMessage({ type: 'button', line, falling }); }
 
   /** Poll pins/DAC/matrix now (resolves with the worker's pollResult). */
