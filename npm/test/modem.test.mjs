@@ -100,3 +100,37 @@ test('dns lookup', async () => {
   await tick();
   assert.match(text(), /\+GETHOSTBYNAME: 93\.184\.216\.34\r\nOK\r\n/);
 });
+
+test('security: unterminated flood is dropped with ERROR, memory bounded', async () => {
+  const { server, out, events } = rig();
+  server.feed(new Uint8Array(200000).fill(65), 1000); // 'A'*200k, no newline
+  await tick();
+  assert.equal(server.bufLen, 0, 'buffer cleared after cap');
+  assert.ok(out.some((o) => o.text.includes('ERROR')));
+  assert.ok(events.some((e) => e.op === 'line-too-long'));
+  // Server still answers the next well-formed command.
+  server.feed(enc.encode('AT+GETSTATUS?\r\n'), 2000);
+  await tick();
+  assert.match(out.map((o) => o.text).join(''), /\+GETSTATUS: 6/);
+});
+
+test('security: oversized CLIENTSEND is refused, not buffered', async () => {
+  const { server, text, events } = rig();
+  server.feed(enc.encode('AT+CLIENTSEND=0,999999999\r\n'), 1000);
+  await tick();
+  assert.match(text(), /ERROR/);
+  assert.ok(events.some((e) => e.op === 'send-too-large'));
+  assert.equal(server.payloadExpect, 0);
+});
+
+test('security: pipelined commands are answered in request order', async () => {
+  const { server, text } = rig();
+  // Two commands in one burst; replies must keep request order even
+  // though the first op is async (dns lookup stub).
+  server.feed(enc.encode('AT+GETHOSTBYNAME=example.test\r\nAT+GETSTATUS?\r\n'), 1000);
+  await tick(); await tick();
+  const body = text();
+  const dnsAt = body.indexOf('+GETHOSTBYNAME');
+  const statusAt = body.indexOf('+GETSTATUS');
+  assert.ok(dnsAt >= 0 && statusAt > dnsAt, body);
+});

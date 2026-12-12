@@ -36,6 +36,8 @@ import { NodeGateway } from './gateway-node.js';
 export { RPC_PROTOCOL, RA_HZ, S3_HZ, SCI_BASE, SCI_MODEM, SCI_SERIAL1 };
 export { PaceController, MatrixDecoder };
 
+const GW_METHODS = new Set(['scan', 'connect', 'send', 'available', 'recv', 'close', 'dns']);
+
 const isNode = typeof process !== 'undefined' && !!process.versions?.node && typeof Worker !== 'undefined' ? false
   : typeof process !== 'undefined' && !!process.versions?.node;
 
@@ -118,7 +120,7 @@ export class UnoR4BoardSession {
     this.ra.postMessage({
       type: 'init', glueUrl,
       wasm: wasmBytes,
-      firmware: opts.firmware ? [...new Uint8Array(opts.firmware)] : [],
+      firmware: opts.firmware ? new Uint8Array(opts.firmware) : new Uint8Array(0),
       appBase: opts.appBase ?? 0x4000
     });
 
@@ -133,9 +135,9 @@ export class UnoR4BoardSession {
           : await (await fetch(s3Bytes)).arrayBuffer();
       }
       this.s3.postMessage({
-        type: 'init', wasm: s3Bytes ? [...new Uint8Array(s3Bytes)] : null,
+        type: 'init', wasm: s3Bytes ? new Uint8Array(s3Bytes) : null,
         board: opts.s3Board || 'none', flashMb: opts.s3FlashMb ?? 4,
-        firmware: (opts.s3Firmware || []).map((f) => ({ kind: f.kind, data: [...new Uint8Array(f.data)] })),
+        firmware: (opts.s3Firmware || []).map((f) => ({ kind: f.kind, data: new Uint8Array(f.data) })),
         mac: opts.mac
       });
     }
@@ -223,14 +225,16 @@ export class UnoR4BoardSession {
         const vNowUs = (this.instr / RA_HZ) * 1e6;
         // Virtual RPC latency: request stamp -> reply stamp.
         this.rpcVirtual.push(Math.max(0, (vNowUs - reqV) / 1000));
+        if (this.rpcVirtual.length > 8192) this.rpcVirtual.splice(0, 4096);
         if (!this.modemRxQ.push(bytes)) this.onLog(`modemRx queue full, dropped ${bytes.length}B`);
         // Replies are consumed by the RA guest at its next slice.
         const all = this.modemRxQ.takeAll();
-        if (all.length) this.ra.postMessage({ type: 'injectModem', bytes: [...all] });
+        if (all.length) this.ra.postMessage({ type: 'injectModem', bytes: all });
         break;
       }
       case 'rpc':
         this.rpcWall.push(m.wallMs || 0);
+        if (this.rpcWall.length > 8192) this.rpcWall.splice(0, 4096);
         this.rpcEvents.push(m);
         if (this.rpcEvents.length > 512) this.rpcEvents.shift();
         break;
@@ -242,10 +246,15 @@ export class UnoR4BoardSession {
   async _gwCall(m) {
     const gw = this.gateway;
     const reply = (ok, value, error) => this.s3.postMessage({ type: 'gwResult', id: m.id, ok, value, error });
-    if (!gw || typeof gw[m.method] !== 'function') return reply(false, null, 'no gateway method ' + m.method);
+    // Method whitelist: the S3 worker is our own code, but the RPC
+    // surface must never become a generic host-object dispatch
+    // (e.g. method='closeAll' or 'constructor' must not resolve).
+    if (!gw || !GW_METHODS.has(m.method) || typeof gw[m.method] !== 'function') {
+      return reply(false, null, 'gateway method not allowed: ' + m.method);
+    }
     try {
       const v = await gw[m.method](...m.args);
-      reply(true, v instanceof Uint8Array ? [...v] : v);
+      reply(true, v);
     } catch (e) {
       reply(false, null, String(e && e.message || e));
     }
@@ -257,7 +266,7 @@ export class UnoR4BoardSession {
     if (!all.length) return;
     // Virtual timestamp of this flush = current RA virtual position.
     const vtimeUs = Math.floor((this.instr / RA_HZ) * 1e6);
-    this.s3.postMessage({ type: 'modemRx', bytes: [...all], vtimeUs });
+    this.s3.postMessage({ type: 'modemRx', bytes: all, vtimeUs });
   }
 
   _serial(bytes, channel) {
@@ -281,7 +290,7 @@ export class UnoR4BoardSession {
    *  caller passes {channel:'sci2'}. WiFi: SCI user channel of the
    *  variant's Serial (SCI2 on the RA4M1 map used by proofs). */
   injectSerial(data, { channel } = {}) {
-    const bytes = typeof data === 'string' ? [...new TextEncoder().encode(data)] : [...new Uint8Array(data)];
+    const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
     if (channel === 'sci1' || channel === 'sci2' || channel === 'sci3') {
       const ch = { sci1: 1, sci2: 2, sci3: 3 }[channel];
       this.ra.postMessage({ type: 'injectSci', channel: ch, bytes });
@@ -301,9 +310,13 @@ export class UnoR4BoardSession {
   /** Poll pins/DAC/matrix now (resolves with the worker's pollResult). */
   poll() {
     return new Promise((res) => {
-      this._pollWaiters.push(res);
+      const waiter = (v) => res(v);
+      this._pollWaiters.push(waiter);
       this.ra.postMessage({ type: 'poll' });
-      setTimeout(() => res(this.lastPoll), 2000);
+      setTimeout(() => {
+        const i = this._pollWaiters.indexOf(waiter);
+        if (i >= 0) { this._pollWaiters.splice(i, 1); res(this.lastPoll); }
+      }, 2000);
     });
   }
 

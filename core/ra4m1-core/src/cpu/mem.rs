@@ -113,6 +113,12 @@ impl FlatMemory {
     /// in flash or RAM go there; bytes landing anywhere else create (or
     /// extend) an extra region, so ELF segments / WAD images just work.
     pub fn load(&mut self, data: &[u8], base: u32) {
+        // Cap bytes diverted into ad-hoc extra regions: a hostile or
+        // corrupt image must not grow wasm memory without bound via
+        // region creation/extension. Flash/RAM writes are unaffected
+        // (fixed-size), MMIO writes were already dropped.
+        const MAX_EXTRA_LOAD: usize = 16 << 20;
+        let mut extra_added: usize = 0;
         for (i, &b) in data.iter().enumerate() {
             let a = base.wrapping_add(i as u32);
             if self.in_flash(a) {
@@ -124,7 +130,10 @@ impl FlatMemory {
             } else if let Some(idx) = self.extra_idx(a) {
                 let r = &mut self.extra[idx];
                 r.data[(a - r.base) as usize] = b;
+            } else if extra_added >= MAX_EXTRA_LOAD {
+                // cap hit: drop the byte (see MAX_EXTRA_LOAD above)
             } else {
+                extra_added += 1;
                 // extend backwards into a touching region, else create one
                 let mut done = false;
                 for r in self.extra.iter_mut() {

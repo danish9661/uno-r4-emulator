@@ -26,6 +26,12 @@ const dec = new TextDecoder();
 const u8 = (s) => enc.encode(s);
 const CRLF = '\r\n';
 
+// Guest-triggerable bounds (a malformed sketch must not OOM the S3
+// worker or exhaust host sockets): unterminated lines, CLIENTSEND
+// payloads and concurrent sockets are all capped; excess is answered
+// ERROR (guest takes its failure path) instead of buffering forever.
+export const MODEM_LIMITS = { maxLine: 65536, maxPayload: 262144, maxSockets: 64 };
+
 function ok(cmd, data = '') {
   return u8(`+${cmd}: ${data}${CRLF}OK${CRLF}`);
 }
@@ -73,11 +79,14 @@ export class WifiS3ModemServer {
     this.ssid = '';
     this.softap = false;
     this.pending = 0;         // async ops in flight (diagnostics)
+    this.busy = false;        // one command at a time (sequential modem)
+    this.lastVtimeUs = 0;
   }
 
   feed(bytes, vtimeUs = 0) {
     if (bytes.length) { this.buf.push(bytes); this.bufLen += bytes.length; }
-    this.drain(vtimeUs);
+    this.lastVtimeUs = vtimeUs;
+    this.pump();
   }
 
   take(n) {
@@ -94,37 +103,51 @@ export class WifiS3ModemServer {
     return out;
   }
 
-  drain(vtimeUs) {
-    // CLIENTSEND raw payload state: consume exactly payloadExpect bytes.
+  // Sequential pump: at most one command (or CLIENTSEND payload) is in
+  // flight, matching the real coprocessor firmware and bounding
+  // pipelined-guest work to one gateway op at a time.
+  pump() {
+    if (this.busy) return;
+    const reqV = this.lastVtimeUs || 0;
     if (this.payloadExpect > 0) {
       if (this.bufLen < this.payloadExpect) return;
       const payload = this.take(this.payloadExpect);
-      const { sock, vtimeUs: reqV } = this.payloadFor;
+      const { sock, vtimeUs: pReqV } = this.payloadFor;
       this.payloadExpect = 0; this.payloadFor = null;
-      const done = async () => {
-        try { await this.ops.send(sock, payload); this.onTx(u8(`OK${CRLF}`), reqV); }
-        catch { this.onTx(err(), reqV); }
-      };
-      this.track(done());
+      this.busy = true;
+      this.track((async () => {
+        try { await this.ops.send(sock, payload); this.onTx(u8(`OK${CRLF}`), pReqV); }
+        catch { this.onTx(err(), pReqV); }
+      })().finally(() => { this.busy = false; this.pump(); }));
       return;
     }
-    // Line state: wait for a full \n-terminated request line.
     let nl = -1;
     {
       let off = 0;
-      outer: for (const c of this.buf) {
+      for (const c of this.buf) {
         const i = c.indexOf(10);
-        if (i >= 0) { nl = off + i; break outer; }
+        if (i >= 0) { nl = off + i; break; }
         off += c.length;
       }
     }
-    if (nl < 0) return;
-    const reqV = vtimeUs;
+    if (nl < 0) {
+      if (this.bufLen > MODEM_LIMITS.maxLine) {
+        this.buf.length = 0; this.bufLen = 0;
+        this.onTx(err(), reqV);
+        this.onEvent({ op: 'line-too-long', vtimeUs: reqV });
+      }
+      return;
+    }
+    if (nl > MODEM_LIMITS.maxLine) {
+      this.take(nl + 1);
+      this.onTx(err(), reqV);
+      this.onEvent({ op: 'line-too-long', vtimeUs: reqV });
+      this.pump();
+      return;
+    }
     const line = dec.decode(this.take(nl + 1)).replace(/\r?\n$/, '');
-    this.handleLine(line, reqV);
-    // A line may have armed a payload expectation that the same chunk
-    // already satisfies (common: header+payload in one guest burst).
-    if (this.payloadExpect > 0 || this.bufLen) this.drain(vtimeUs);
+    this.busy = true;
+    this.track(this.handleLine(line, reqV).finally(() => { this.busy = false; this.pump(); }));
   }
 
   track(p) {
@@ -191,6 +214,9 @@ export class WifiS3ModemServer {
           evt({ op: 'dns', host: args[0] }); break;
         }
         case 'BEGINCLIENT': {
+          if (this.sockets.size >= MODEM_LIMITS.maxSockets) {
+            this.replyErr(reqV); evt({ op: 'sockets-full' }); break;
+          }
           const sock = this.nextSock++;
           this.sockState(sock);
           this.reply(cmd, String(sock), reqV); evt({ op: 'beginClient', sock }); break;
@@ -205,9 +231,12 @@ export class WifiS3ModemServer {
         case 'CLIENTSEND': {
           const sock = parseInt(args[0], 10);
           const size = parseInt(args[1], 10);
+          if (!Number.isFinite(size) || size < 0 || size > MODEM_LIMITS.maxPayload) {
+            this.replyErr(reqV); evt({ op: 'send-too-large', sock, size }); break;
+          }
           this.payloadExpect = size;
           this.payloadFor = { sock, vtimeUs: reqV };
-          this.drain(reqV); // payload may already be buffered
+          // pump() (via handleLine's finally) consumes the payload next.
           evt({ op: 'sendBegin', sock, size }); break;
         }
         case 'AVAILABLE': {

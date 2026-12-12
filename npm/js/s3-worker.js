@@ -52,6 +52,9 @@ function withBytes(bytes, f) {
 }
 function rpc(method, ...args) {
   return new Promise((resolve, reject) => {
+    // Bounded in-flight gateway calls: a pipelining guest must not be
+    // able to stack unbounded host operations behind the modem.
+    if (gwPending.size >= 64) { reject(new Error('gateway in-flight cap')); return; }
     const id = ++gwSeq;
     gwPending.set(id, { resolve, reject });
     send({ type: 'gwCall', id, method, args });
@@ -63,9 +66,15 @@ function drainConsole() {
   if (!emu || !wasm.esp32sim_out_take) return out;
   try {
     const n = wasm.esp32sim_out_take(emu);
+    let bytes = 0;
     for (let i = 0; i < n; i++) {
       const kind = wasm.esp32sim_out_kind(emu, i), p = wasm.esp32sim_out_ptr(emu, i), len = wasm.esp32sim_out_len(emu, i);
-      if (kind === 1) out.push(new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, p, len)));
+      if (kind !== 1) continue;
+      // Cap per-slice console volume: guest firmware printing unbounded
+      // output must not grow worker memory between host drains.
+      if (out.length >= 256 || bytes + len > 65536) break;
+      bytes += len;
+      out.push(new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, p, len)));
     }
   } catch { /* console drain is best-effort */ }
   return out;
@@ -103,14 +112,14 @@ async function init(msg) {
   modem = new WifiS3ModemServer({
     scan: () => rpc('scan'),
     connect: (sock, host, portNo) => rpc('connect', sock, host, portNo),
-    send: (sock, bytes) => rpc('send', sock, [...bytes]),
+    send: (sock, bytes) => rpc('send', sock, new Uint8Array(bytes)),
     available: (sock) => rpc('available', sock),
     recv: async (sock, max) => new Uint8Array(await rpc('recv', sock, max)),
     close: (sock) => rpc('close', sock),
     dns: (host) => rpc('dns', host)
   }, {
     mac: msg.mac,
-    onTx: (bytes, reqVtimeUs) => send({ type: 'modemTx', bytes: [...bytes], reqVtimeUs }),
+    onTx: (bytes, reqVtimeUs) => send({ type: 'modemTx', bytes, reqVtimeUs }),
     onEvent: (e) => send({ type: 'rpc', ...e })
   });
   send({ type: 'ready', hz, booted, firmwareLoaded: !!(msg.firmware && msg.firmware.length) });
