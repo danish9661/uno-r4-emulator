@@ -147,8 +147,14 @@ user sketches always target the RA4M1 only.
   the image, at which point it loads via `s3Firmware`.
 - Engine throughput ceiling bounds 2× pace on loaded hosts; see the
   speed-gate output in release notes.
-- Platform (OpenHW) integration is Phase 2 (catalog/runner/mirrors)
-  and is not part of this package yet.
+- Platform (OpenHW) integration landed in the frontend worktree
+  `wt-unor4` (branch test/unor4-integrate): byte-identical mirrors
+  under `src/engines/uno-r4/` + `public/vendor/board-engines/uno-r4/`,
+  `uno-r4-emulator` vite alias + importEngine case, UnoR4Runner
+  adapter, execute.ts routing, COMPONENT_PINS + simulatorConstants
+  (FQBNs `arduino:renesas_uno:minima` / `:unor4wifi`), backend
+  registry entry (`wt-unor4-be`). Build green; browser circuit
+  sweeps + in-browser pace re-verification remain (below).
 
 ## Build from a clean checkout
 
@@ -177,6 +183,17 @@ is vendored here.
 - ArduinoCore-renesas: 1.6.0
 
 ## Verification backlog (deferred to ticketed batches)
+
+- Browser sweeps on :5225 (Minima blink/Serial/ADC/PWM/I2C/SPI/UART/
+  DAC cells + WiFi scan/HTTP/LED-matrix cells) and in-browser pace
+  re-verification at 1×/2×. Headless Chromium died twice under host
+  memory pressure during smoke attempts (2026-12-12) — retry when
+  the host is quiet. Evidence so far: production build green, dev
+  server :5225 HTTP 200, vendor assets served 200, runner chunks
+  present in dist.
+- Backend compile proof through :5000 for the renesas_uno registry
+  entry (compiler image must install arduino:renesas_uno 1.6.0;
+  local arduino-cli compiles of minima blink + WiFiS3 sketch pass).
 
 - Speed gate 2× re-measure in a quiet window (load <2.5): 1× passed
   repeatedly (0.000…0.013 %/60 s); 2× best +5.09 % under load 4–8
