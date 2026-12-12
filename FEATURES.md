@@ -226,10 +226,16 @@ is vendored here.
   re-run modem security tests (flood/oversize/order) + new UDP test.
 - WiFi UDP end-to-end cell (compiled WiFiUdp sketch vs local dgram
   echo server) once the modem UDP implementation is ticket-verified.
-- RAM optimization pass: baselines measured (process RSS: startup
-  59 MB, Minima idle 74 MB, blink 129 MB, WiFi idle 179 MB, WiFi RPC
-  cell 204 MB; constrained-heap 256 MB self-cap run completes at
-  ~284 MB RSS). Remaining: per-slice allocation audit in pump loop.
+- RAM baselines measured (process RSS: startup 59 MB, Minima idle
+  74 MB, blink 129 MB, WiFi idle 179 MB, WiFi RPC cell 204 MB;
+  constrained-heap 256 MB self-cap run completes at ~284 MB RSS).
+  Attribution audit: JS heapUsed stays flat (~7-10 MB) across all
+  cells while RSS grows — growth is V8 external + wasm linear-memory
+  reservation + worker thread stacks committing lazily, not JS
+  retention. Per-slice churn in the RA pump is GC-bounded (drain
+  arrays are per-chunk and dropped; queues byte-capped). Session
+  teardown terminates both workers (scripts exit cleanly).
+  Remaining: 30 s plateau sampling to confirm RSS stabilises.
 - CAN FD: N/A by silicon (evidence above) — no mailbox FD layout
   exists to implement on R7FA4M1AB3CFM. Implementing FD needs register-level proof firmware.
 
