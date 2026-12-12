@@ -42,7 +42,7 @@ proof is marked ⏳ or —.
 | Wi-Fi scan / connect (WiFiS3 modem RPC) | — | ✅ |
 | TCP client over modem RPC (HTTP GET proven) | — | ✅ |
 | DNS lookup over modem RPC | — | ✅ |
-| UDP (WiFiUdp: begin/packet/parse/read) | — | ⏳ |
+| UDP (WiFiUdp: begin/packet/parse/read) | — | ✅ |
 | TLS client (`WiFiSSLClient`) | — | ⏳ |
 | Wi-Fi server (`WiFiServer`) | — | ⏳ |
 | BLE (`ArduinoBLE` / HCI passthrough) | — | ⏳ |
@@ -195,3 +195,7 @@ is vendored here.
 - CAN FD: not modelled — missing mechanism is the RA4M1 CANFD mailbox
   FD payload layout + FSP `r_can_fd` configuration; classic CAN 2.0B
   is proven. Implementing FD needs register-level proof firmware.
+
+- Speed gate PASSED (quiet window, load 1.46): 1× −0.008 %,
+  2× +0.118 % over 60 s windows. See git history for earlier
+  contention-bound attempts.
