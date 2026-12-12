@@ -8,6 +8,7 @@
 // empty); `available` returns bytes buffered at the gateway.
 
 import net from 'node:net';
+import tls from 'node:tls';
 import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 
@@ -19,6 +20,7 @@ export class NodeGateway {
     ];
     this.sockets = new Map(); // sock -> {net.Socket, buf:[] chunks, len}
     this.udpSockets = new Map(); // sock -> {dgram.Socket, queue:[], bytes}
+    this.servers = new Map(); // sock -> {srv, pending:[clientStates]}
   }
 
   async scan() { return this.scanResults; }
@@ -109,10 +111,52 @@ export class NodeGateway {
     const st = this.udpSockets.get(sock);
     if (st) { try { st.s.close(); } catch {} this.udpSockets.delete(sock); }
   }
+  tlsConnect(sock, host, port) {
+    return new Promise((resolve) => {
+      const s = tls.connect({ host, port, rejectUnauthorized: false });
+      const st = { s, chunks: [], len: 0, err: false };
+      s.on('data', (d) => { st.chunks.push(new Uint8Array(d)); st.len += d.length; });
+      s.on('error', () => { st.err = true; });
+      s.on('close', () => { st.err = true; });
+      const timer = setTimeout(() => { try { s.destroy(); } catch {} done(false); }, 10000);
+      const done = (ok) => { clearTimeout(timer); if (ok) this.sockets.set(sock, st); resolve(ok); };
+      s.once('secureConnect', () => done(true));
+      s.once('error', () => { try { s.destroy(); } catch {} done(false); });
+    });
+  }
+  serverListen(sock, port) {
+    return new Promise((resolve) => {
+      const srv = net.createServer();
+      const st = { srv, pending: [] };
+      srv.on('connection', (c) => {
+        const cst = { s: c, chunks: [], len: 0, err: false };
+        c.on('data', (d) => { cst.chunks.push(new Uint8Array(d)); cst.len += d.length; });
+        c.on('error', () => { cst.err = true; });
+        c.on('close', () => { cst.err = true; });
+        if (st.pending.length < 16) st.pending.push(cst);
+        else c.destroy();
+      });
+      srv.once('error', () => resolve(false));
+      srv.listen(port, '0.0.0.0', () => { this.servers.set(sock, st); resolve(true); });
+    });
+  }
+  async serverAccept(srvSock, clientSock) {
+    const st = this.servers.get(srvSock);
+    if (!st || !st.pending.length) return false;
+    const cst = st.pending.shift();
+    this.sockets.set(clientSock, cst);
+    return true;
+  }
+  async serverEnd(sock) {
+    const st = this.servers.get(sock);
+    if (st) { try { st.srv.close(); } catch {} this.servers.delete(sock); }
+  }
   closeAll() {
     for (const st of this.sockets.values()) { try { st.s.destroy(); } catch {} }
     this.sockets.clear();
     for (const st of this.udpSockets.values()) { try { st.s.close(); } catch {} }
     this.udpSockets.clear();
+    for (const st of this.servers.values()) { try { st.srv.close(); } catch {} }
+    this.servers.clear();
   }
 }

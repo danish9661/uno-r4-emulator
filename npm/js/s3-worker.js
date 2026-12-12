@@ -102,12 +102,29 @@ async function init(msg) {
       const rc = withBytes(new Uint8Array(f.data), (p, n) => wasm.esp32sim_load(emu, f.kind, p, n));
       if (rc !== 0) send({ type: 'log', text: `esp32sim_load kind=${f.kind} rc=${rc}` });
     }
+    if (typeof wasm.esp32sim_ble_forward === 'function') {
+      try { wasm.esp32sim_ble_forward(emu, 1); } catch { /* forwarding is best-effort pre-boot */ }
+    }
     booted = wasm.esp32sim_boot(emu, 0) === 0;
     send({ type: 'log', text: `coprocessor firmware boot ${booted ? 'ok' : 'failed'}` });
   } else {
     // Bare S3 (ROM only): cycles advance; the modem endpoint below is
     // what the RA guest talks to. Boot so run/cycles behave normally.
     try { booted = wasm.esp32sim_boot(emu, 0) === 0; } catch { booted = false; }
+  }
+  // HCI forwarding queue (copies out of wasm memory before next take).
+  let hciQueue = [], hciQueueOff = 0, hciQueueBytes = 0;
+  function hciFill() {
+    const n = wasm.esp32sim_ble_hci_take(emu) || 0;
+    for (let i = 0; i < n; i++) {
+      const len = wasm.esp32sim_ble_hci_len(emu, i);
+      const ptr = wasm.esp32sim_ble_hci_ptr(emu, i);
+      if (ptr && len) {
+        hciQueue.push(new Uint8Array(wasm.memory.buffer, ptr, len).slice());
+        hciQueueBytes += len;
+      }
+    }
+    if (hciQueueBytes > 262144) { hciQueue = []; hciQueueOff = 0; hciQueueBytes = 0; }
   }
   modem = new WifiS3ModemServer({
     scan: () => rpc('scan'),
@@ -120,7 +137,41 @@ async function init(msg) {
     udpBegin: (sock, port, addr) => rpc('udpBegin', sock, port, addr),
     udpPoll: (sock) => rpc('udpPoll', sock),
     udpSend: (sock, host, port, bytes) => rpc('udpSend', sock, host, port, new Uint8Array(bytes)),
-    udpClose: (sock) => rpc('udpClose', sock)
+    udpClose: (sock) => rpc('udpClose', sock),
+    tlsConnect: (sock, host, port) => rpc('tlsConnect', sock, host, port),
+    serverListen: (sock, port) => rpc('serverListen', sock, port),
+    serverAccept: (srv, client) => rpc('serverAccept', srv, client),
+    serverEnd: (sock) => rpc('serverEnd', sock),
+    // BLE HCI passthrough on the esp32sim instance (bridge builds export
+    // esp32sim_ble_hci_* with indexed ptr/len after take(); the plain
+    // build may not — then these throw and the modem answers ERROR, a
+    // documented missing mechanism: HCI forwarding also needs the
+    // virtual-controller ELF loaded + esp32sim_ble_forward(emu,1)
+    // before boot, which the host may supply via s3Firmware kinds.)
+    bleHciAvailable: async () => {
+      if (!emu || typeof wasm.esp32sim_ble_hci_take !== 'function') throw new Error('ble hci unavailable in this esp32sim build');
+      hciFill();
+      return hciQueueBytes;
+    },
+    bleHciRead: async (max) => {
+      if (!emu || typeof wasm.esp32sim_ble_hci_take !== 'function') throw new Error('ble hci unavailable in this esp32sim build');
+      hciFill();
+      const out = new Uint8Array(Math.min(hciQueueBytes, max));
+      let o = 0;
+      while (o < out.length) {
+        const head = hciQueue[0];
+        const takeN = Math.min(head.length - hciQueueOff, out.length - o);
+        out.set(head.subarray(hciQueueOff, hciQueueOff + takeN), o);
+        o += takeN; hciQueueOff += takeN; hciQueueBytes -= takeN;
+        if (hciQueueOff >= head.length) { hciQueue.shift(); hciQueueOff = 0; }
+      }
+      return out;
+    },
+    bleHciWrite: async (bytes) => {
+      if (!emu || typeof wasm.esp32sim_ble_hci_rx_push !== 'function') throw new Error('ble hci unavailable in this esp32sim build');
+      const rc = withBytes(new Uint8Array(bytes), (pp, nn) => wasm.esp32sim_ble_hci_rx_push(emu, pp, nn));
+      if (rc !== 0) throw new Error('ble hci rx_push rejected rc=' + rc);
+    }
   }, {
     mac: msg.mac,
     onTx: (bytes, reqVtimeUs) => send({ type: 'modemTx', bytes, reqVtimeUs }),

@@ -32,7 +32,14 @@ function rig(ops = {}) {
     udpBegin: ops.udpBegin || (async () => true),
     udpPoll: ops.udpPoll || (async () => null),
     udpSend: ops.udpSend || (async () => true),
-    udpClose: ops.udpClose || (async () => {})
+    udpClose: ops.udpClose || (async () => {}),
+    tlsConnect: ops.tlsConnect || (async () => true),
+    serverListen: ops.serverListen || (async () => true),
+    serverAccept: ops.serverAccept || (async () => false),
+    serverEnd: ops.serverEnd || (async () => {}),
+    bleHciAvailable: ops.bleHciAvailable || (async () => 0),
+    bleHciRead: ops.bleHciRead || (async () => new Uint8Array(0)),
+    bleHciWrite: ops.bleHciWrite || (async () => {})
   }, {
     onTx: (bytes, reqV) => out.push({ text: dec.decode(bytes), bytes, reqV }),
     onEvent: (e) => events.push(e)
@@ -89,13 +96,11 @@ test('client connect/send/receive/close round trip', async () => {
   assert.match(text(), /\+CLIENTCLOSE: \r\nOK\r\n/);
 });
 
-test('unknown and TLS commands error instead of hanging', async () => {
+test('unknown commands error instead of hanging', async () => {
   const { server, text } = rig();
   server.feed(enc.encode('AT+NOPECMD\r\n'), 1000);
   await tick();
-  server.feed(enc.encode('AT+SSLBEGINCLIENT=0,x,443\r\n'), 2000);
-  await tick();
-  assert.equal((text().match(/ERROR/g) || []).length, 2);
+  assert.equal((text().match(/ERROR/g) || []).length, 1);
 });
 
 test('dns lookup', async () => {
@@ -163,4 +168,98 @@ test('udp: begin/send/parse/read/remote round trip', async () => {
   assert.ok(text().includes('|hello-udpOK'), text());
   await feed('AT+UDPREMOTEIP=0\r\n', 7000);
   assert.match(text(), /\+UDPREMOTEIP: 10\.0\.0\.9/);
+});
+
+test('tls: begin/connect/send/receive/close over the modem grammar', async () => {
+  const sent = [];
+  const { server, text } = rig({
+    tlsConnect: async () => true,
+    send: async (sock, bytes) => sent.push(bytes),
+    recv: async () => enc.encode('tls-body'),
+    available: async () => 8
+  });
+  const feed = async (str, v) => { server.feed(enc.encode(str), v); await tick(); };
+  await feed('AT+SSLBEGINCLIENT\r\n', 1000);
+  assert.match(text(), /\+SSLBEGINCLIENT: 0\r\nOK\r\n/);
+  await feed('AT+SSLCLIENTCONNECT=0,secure.test,443,5000\r\n', 2000);
+  assert.match(text(), /\+SSLCLIENTCONNECT: \r\nOK\r\n/);
+  server.feed(enc.encode('AT+SSLCLIENTSEND=0,4\r\nGET '), 3000);
+  await tick();
+  assert.equal(dec.decode(sent[0]), 'GET ');
+  await feed('AT+SSLAVAILABLE=0\r\n', 4000);
+  assert.match(text(), /\+SSLAVAILABLE: 8\r\nOK\r\n/);
+  await feed('AT+SSLCLIENTRECEIVE=0,64\r\n', 5000);
+  assert.ok(text().includes('|tls-bodyOK'), text());
+  await feed('AT+SSLCLIENTCLOSE=0\r\n', 6000);
+  assert.match(text(), /\+SSLCLIENTCLOSE: \r\nOK\r\n/);
+});
+
+test('server: listen/accept/write/end over the modem grammar', async () => {
+  const sentTo = [];
+  let accepted = false;
+  const { server, text } = rig({
+    serverAccept: async () => { accepted = true; return true; },
+    send: async (sock, bytes) => sentTo.push({ sock, text: dec.decode(bytes) })
+  });
+  const feed = async (str, v) => { server.feed(enc.encode(str), v); await tick(); };
+  await feed('AT+BEGINSERVER=80\r\n', 1000);
+  assert.match(text(), /\+BEGINSERVER: 0\r\nOK\r\n/);
+  await feed('AT+SERVERAVAILABLE=0\r\n', 2000);
+  assert.match(text(), /\+SERVERAVAILABLE: 1\r\nOK\r\n/);
+  assert.equal(accepted, true);
+  server.feed(enc.encode('AT+SERVERWRITE=0,5\r\nhello'), 3000);
+  await tick();
+  assert.deepEqual(sentTo, [{ sock: 1, text: 'hello' }]);
+  await feed('AT+SERVEREND=0\r\n', 4000);
+  assert.match(text(), /\+SERVEREND: \r\nOK\r\n/);
+});
+
+test('gateway: live TCP server accept + echo via NodeGateway', async () => {
+  const net = await import('node:net');
+  const { NodeGateway } = await import('../js/gateway-node.js');
+  const gw = new NodeGateway();
+  // Find a free port, then let the GATEWAY listen on it (the modem
+  // server is the listener; the external client connects to it).
+  const probe = net.createServer();
+  await new Promise((r) => probe.listen(0, '127.0.0.1', r));
+  const port = probe.address().port;
+  await new Promise((r) => probe.close(r));
+  const srv = { close: () => {} };
+  try {
+    assert.equal(await gw.serverListen(10, port), true);
+    const client = net.connect({ host: '127.0.0.1', port });
+    await new Promise((r) => client.once('connect', r));
+    client.write('ping');
+    // Wait for gateway pending queue to fill.
+    let ok = false;
+    for (let i = 0; i < 50 && !ok; i++) {
+      ok = await gw.serverAccept(10, 11);
+      if (!ok) await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(ok, true);
+    let got = '';
+    for (let i = 0; i < 50; i++) {
+      const chunk = await gw.recv(11, 64);
+      got += dec.decode(chunk);
+      if (got.includes('ping')) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(got.includes('ping'), got);
+    await gw.send(11, enc.encode('echo:ping'));
+    let back = '';
+    for (let i = 0; i < 50; i++) {
+      back += dec.decode(await new Promise((r) => {
+        const chunks = [];
+        client.once('data', (d) => r(new Uint8Array(d)));
+        setTimeout(() => r(new Uint8Array(0)), 100);
+      }));
+      if (back.includes('echo:ping')) break;
+    }
+    assert.ok(back.includes('echo:ping'), back);
+    await gw.serverEnd(10);
+    client.destroy();
+  } finally {
+    srv.close();
+    gw.closeAll();
+  }
 });

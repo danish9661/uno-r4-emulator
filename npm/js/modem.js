@@ -116,7 +116,7 @@ export class WifiS3ModemServer {
       this.payloadExpect = 0; this.payloadFor = null;
       this.busy = true;
       this.track((async () => {
-        if (this.payloadUdp) {
+        if (this.payloadKind === 'udp') {
           const st = this.sockState(sock);
           st.txBuf.push(payload);
           st.txLen += payload.length;
@@ -124,9 +124,23 @@ export class WifiS3ModemServer {
           else this.onTx(u8(`OK${CRLF}`), pReqV);
           return;
         }
+        if (this.payloadKind === 'discard') { this.onTx(u8(`OK${CRLF}`), pReqV); return; }
+        if (this.payloadKind === 'server') {
+          const st = this.sockState(sock);
+          const client = st.lastClient;
+          if (client === null || client === undefined) { this.onTx(err(), pReqV); return; }
+          try { await this.ops.send(client, payload); this.onTx(u8(`OK${CRLF}`), pReqV); }
+          catch { this.onTx(err(), pReqV); }
+          return;
+        }
+        if (this.payloadKind === 'hci') {
+          try { await this.ops.bleHciWrite(payload); this.onTx(u8(`OK${CRLF}`), pReqV); }
+          catch { this.onTx(err(), pReqV); }
+          return;
+        }
         try { await this.ops.send(sock, payload); this.onTx(u8(`OK${CRLF}`), pReqV); }
         catch { this.onTx(err(), pReqV); }
-      })().finally(() => { this.busy = false; this.payloadUdp = false; this.pump(); }));
+      })().finally(() => { this.busy = false; this.payloadKind = 'tcp'; this.pump(); }));
       return;
     }
     let nl = -1;
@@ -171,7 +185,8 @@ export class WifiS3ModemServer {
     if (!this.sockets.has(sock)) {
       this.sockets.set(sock, {
         host: '', port: 0, rx: new Uint8Array(0),
-        udp: null, txBuf: [], txLen: 0, txDest: null
+        udp: null, txBuf: [], txLen: 0, txDest: null,
+        server: null, lastClient: null, tls: false
       });
     }
     return this.sockets.get(sock);
@@ -309,7 +324,7 @@ export class WifiS3ModemServer {
           }
           this.payloadExpect = size;
           this.payloadFor = { sock, vtimeUs: reqV };
-          this.payloadUdp = true;
+          this.payloadKind = 'udp';
           evt({ op: 'udpWriteBegin', sock, size }); break;
         }
         case 'UDPPARSE': {
@@ -382,7 +397,7 @@ export class WifiS3ModemServer {
           }
           this.payloadExpect = size;
           this.payloadFor = { sock, vtimeUs: reqV };
-          this.payloadUdp = false;
+          this.payloadKind = 'tcp';
           // pump() (via handleLine's finally) consumes the payload next.
           evt({ op: 'sendBegin', sock, size }); break;
         }
@@ -427,14 +442,153 @@ export class WifiS3ModemServer {
           const s = this.sockets.get(parseInt(args[0], 10));
           this.reply(cmd, String(s ? s.port : 0), reqV); break;
         }
-        case 'SSLBEGINCLIENT': case 'SSLCLIENTCONNECT': case 'SSLCLIENTCONNECTNAME':
-        case 'SSLCLIENTCONNECTIP': case 'SSLCLIENTSEND': case 'SSLCLIENTRECEIVE':
-        case 'SSLCLIENTCLOSE': case 'SSLIPCLIENT': case 'SSLCLIENTSTATE':
-        case 'BEGINSERVER': case 'CLIENTCONNECTEDSERVER':
-          // TLS/server sockets are not modelled by the coprocessor
-          // endpoint yet (documented gap); answer ERROR so guest code
-          // takes its failure path instead of hanging.
-          this.replyErr(reqV); evt({ op: 'unsupported', cmd }); break;
+        case 'SSLBEGINCLIENT': {
+          if (this.sockets.size >= MODEM_LIMITS.maxSockets) { this.replyErr(reqV); evt({ op: 'sockets-full' }); break; }
+          const sock = this.nextSock++;
+          const st = this.sockState(sock);
+          st.tls = true;
+          this.reply(cmd, String(sock), reqV); evt({ op: 'sslBeginClient', sock }); break;
+        }
+        case 'SSLCLIENTCONNECT': case 'SSLCLIENTCONNECTNAME': case 'SSLCLIENTCONNECTIP': {
+          const [sock, host, port] = [parseInt(args[0], 10), args[1], parseInt(args[2], 10)];
+          const good = await this.ops.tlsConnect(sock, host, port);
+          if (good) { const st = this.sockState(sock); st.host = host; st.port = port; st.tls = true; this.reply(cmd, '', reqV); }
+          else this.replyErr(reqV);
+          evt({ op: 'tlsConnect', sock, host, port, good }); break;
+        }
+        case 'SSLCLIENTSEND': {
+          const sock = parseInt(args[0], 10);
+          const size = parseInt(args[1], 10);
+          if (!Number.isFinite(size) || size < 0 || size > MODEM_LIMITS.maxPayload) {
+            this.replyErr(reqV); evt({ op: 'send-too-large', sock, size }); break;
+          }
+          this.payloadExpect = size;
+          this.payloadFor = { sock, vtimeUs: reqV };
+          this.payloadKind = 'tcp';
+          evt({ op: 'tlsSendBegin', sock, size }); break;
+        }
+        case 'SSLCLIENTRECEIVE': {
+          const sock = parseInt(args[0], 10);
+          const size = parseInt(args[1], 10);
+          const st = this.sockState(sock);
+          if (st.rx.length === 0) {
+            const chunk = await this.ops.recv(sock, size);
+            if (chunk && chunk.length) st.rx = chunk;
+          }
+          const takeN = Math.min(size, st.rx.length);
+          const payload = st.rx.subarray(0, takeN);
+          st.rx = st.rx.subarray(takeN);
+          this.replySized(cmd, payload, reqV);
+          evt({ op: 'tlsReceive', sock, n: takeN }); break;
+        }
+        case 'SSLAVAILABLE': {
+          const sock = parseInt(args[0], 10);
+          const st = this.sockState(sock);
+          const n = st.rx.length + await this.ops.available(sock);
+          this.reply(cmd, String(n), reqV); break;
+        }
+        case 'SSLCLIENTCLOSE': {
+          const sock = parseInt(args[0], 10);
+          await this.ops.close(sock).catch(() => {});
+          this.sockets.delete(sock);
+          this.reply(cmd, '', reqV); evt({ op: 'tlsClose', sock }); break;
+        }
+        case 'SSLCLIENTCONNECTED': {
+          const sock = parseInt(args[0], 10);
+          this.reply(cmd, this.sockets.get(sock) ? '1' : '0', reqV); break;
+        }
+        case 'SSLCLIENTSTATE': this.reply(cmd, '0', reqV); break;
+        case 'SSLIPCLIENT': {
+          // One-shot connect variant: behaves like BEGINCLIENT+CONNECT.
+          if (this.sockets.size >= MODEM_LIMITS.maxSockets) { this.replyErr(reqV); break; }
+          const sock = this.nextSock++;
+          const st = this.sockState(sock);
+          st.tls = true;
+          const [host, port] = [args[0], parseInt(args[1], 10)];
+          const good = await this.ops.tlsConnect(sock, host, port);
+          if (good) { st.host = host; st.port = port; this.reply(cmd, String(sock), reqV); }
+          else { this.sockets.delete(sock); this.replyErr(reqV); }
+          evt({ op: 'sslIpClient', sock, host, port, good }); break;
+        }
+        case 'SETCAROOT': {
+          const sock = parseInt(args[0], 10);
+          const size = parseInt(args[1], 10);
+          if (!Number.isFinite(size) || size < 0 || size > MODEM_LIMITS.maxPayload) {
+            this.replyErr(reqV); evt({ op: 'caroot-too-large', sock, size }); break;
+          }
+          this.payloadExpect = size;
+          this.payloadFor = { sock, vtimeUs: reqV };
+          this.payloadKind = 'discard';
+          evt({ op: 'setCaRoot', sock, size }); break;
+        }
+        case 'BEGINSERVER': {
+          if (this.sockets.size >= MODEM_LIMITS.maxSockets) { this.replyErr(reqV); evt({ op: 'sockets-full' }); break; }
+          const sock = this.nextSock++;
+          const port = parseInt(args[0], 10);
+          const good = await this.ops.serverListen(sock, port);
+          if (good) {
+            const st = this.sockState(sock);
+            st.server = { port };
+            this.reply(cmd, String(sock), reqV);
+          } else this.replyErr(reqV);
+          evt({ op: 'beginServer', sock, port, good }); break;
+        }
+        case 'SERVERAVAILABLE': case 'SERVERACCEPT': {
+          const srv = parseInt(args[0], 10);
+          const st = this.sockState(srv);
+          if (st.lastClient !== null && st.lastClient !== undefined && this.sockets.has(st.lastClient)) {
+            this.reply(cmd, String(st.lastClient), reqV);
+            evt({ op: 'serverAcceptCached', srv, client: st.lastClient }); break;
+          }
+          const clientSock = this.nextSock;
+          const good = await this.ops.serverAccept(srv, clientSock);
+          if (good) {
+            this.nextSock++;
+            this.sockState(clientSock);
+            st.lastClient = clientSock;
+            this.reply(cmd, String(clientSock), reqV);
+          } else this.reply(cmd, '-1', reqV);
+          evt({ op: 'serverAccept', srv, client: good ? clientSock : -1 }); break;
+        }
+        case 'SERVERWRITE': {
+          const sock = parseInt(args[0], 10);
+          const size = parseInt(args[1], 10);
+          if (!Number.isFinite(size) || size < 0 || size > MODEM_LIMITS.maxPayload) {
+            this.replyErr(reqV); evt({ op: 'serverWriteTooLarge', sock, size }); break;
+          }
+          this.payloadExpect = size;
+          this.payloadFor = { sock, vtimeUs: reqV };
+          this.payloadKind = 'server';
+          evt({ op: 'serverWriteBegin', sock, size }); break;
+        }
+        case 'SERVEREND': {
+          const sock = parseInt(args[0], 10);
+          await this.ops.serverEnd(sock).catch(() => {});
+          this.sockets.delete(sock);
+          this.reply(cmd, '', reqV); evt({ op: 'serverEnd', sock }); break;
+        }
+        case 'HCIBEGIN': case 'HCIEND': case 'HCIWAIT':
+          this.reply(cmd, '', reqV); evt({ op: 'hciControl', cmd }); break;
+        case 'HCIAVAILABLE': {
+          const n = await this.ops.bleHciAvailable().catch(() => 0);
+          this.reply(cmd, String(n || 0), reqV); break;
+        }
+        case 'HCIREAD': {
+          const size = parseInt(args[0], 10) || 1024;
+          const bytes = await this.ops.bleHciRead(Math.min(size, MODEM_LIMITS.maxPayload)).catch(() => new Uint8Array(0));
+          this.replySized(cmd, bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []), reqV);
+          evt({ op: 'hciRead', n: bytes ? bytes.length : 0 }); break;
+        }
+        case 'HCIWRITE': {
+          const size = parseInt(args[0], 10);
+          if (!Number.isFinite(size) || size < 0 || size > MODEM_LIMITS.maxPayload) {
+            this.replyErr(reqV); evt({ op: 'hciWriteTooLarge', size }); break;
+          }
+          this.payloadExpect = size;
+          this.payloadFor = { sock: -1, vtimeUs: reqV };
+          this.payloadKind = 'hci';
+          evt({ op: 'hciWriteBegin', size }); break;
+        }
         default:
           // Unknown +CMD: real firmware answers ERROR. Never hang a guest.
           this.replyErr(reqV); evt({ op: 'unknown', cmd }); break;
