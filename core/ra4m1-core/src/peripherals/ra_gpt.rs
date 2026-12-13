@@ -244,6 +244,7 @@ impl Peripheral for RaGpt {
                 if value & (1 << self.ch) != 0 {
                     if !self.running() {
                         self.started_fresh = true;
+                        crate::system::gpt_running_delta(true);
                     }
                     self.cstrt = true;
                     self.last_tick = instruction_count();
@@ -252,8 +253,12 @@ impl Peripheral for RaGpt {
             0x08 => {
                 // GTSTP: stop clears start + CST (channel mask, as GTSTR).
                 if value & (1 << self.ch) != 0 {
+                    let was = self.running();
                     self.cstrt = false;
                     self.gtcr &= !1;
+                    if was {
+                        crate::system::gpt_running_delta(false);
+                    }
                 }
             }
             0x0C => {
@@ -264,10 +269,20 @@ impl Peripheral for RaGpt {
                 }
             }
             0x2C => {
-                if value & 1 != 0 && !self.running() {
+                // Count overall running() transitions: CST is ORed with
+                // CSTRT, so clearing CST while CSTRT holds (or vice
+                // versa) is not a stop.
+                let was = self.running();
+                if value & 1 != 0 && !was {
                     self.started_fresh = true;
                 }
                 self.gtcr = value;
+                let now = self.running();
+                if !was && now {
+                    crate::system::gpt_running_delta(true);
+                } else if was && !now {
+                    crate::system::gpt_running_delta(false);
+                }
                 self.last_tick = instruction_count();
             }
             0x34 => self.gtior = value,
@@ -292,6 +307,7 @@ impl Peripheral for RaGpt {
             if self.gtssr & (1 << 16) != 0 {
                 if !self.running() {
                     self.started_fresh = true;
+                    crate::system::gpt_running_delta(true);
                 }
                 self.cstrt = true;
             }

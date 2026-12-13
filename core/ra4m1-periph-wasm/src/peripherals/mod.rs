@@ -785,6 +785,44 @@ impl Peripherals {
         }
     }
 
+    /// Advance all AGT channels (0x4008_4000 + ch*0x100). The CPU loop
+    /// calls this at 64-instruction publishing points while any AGT is
+    /// running (see system::AGT_RUNNING), so 1 ms underflow IRQs are
+    /// delivered per period instead of coalescing into the single
+    /// NVIC pending bit across coarse driver chunks.
+    pub fn advance_agts(&self, sys: &System) {
+        for slot in self.peripherals.iter() {
+            if !(0x4008_4000..0x4008_4600).contains(&slot.start) {
+                continue;
+            }
+            if let Ok(mut b) = slot.peripheral.try_borrow_mut() {
+                b.tick(sys);
+            }
+        }
+    }
+
+    /// Advance all GPT channels (0x4007_8000 + ch*0x100, ch 0-13). The
+    /// CPU loop calls this at every 64-instruction publishing point
+    /// while any GPT is running (see system::GPT_RUNNING), so
+    /// compare/overflow IRQs are delivered per period instead of
+    /// coalescing into the single NVIC pending bit across coarse
+    /// driver chunks. DMAC-listened channels are also advanced by
+    /// advance_gpts at the same point; the repeated tick partitions
+    /// dt<=0 via last_tick and is a no-op. Stopped channels tick to a
+    /// cheap early return in RaGpt::advance.
+    pub fn advance_gpts_all(&self, sys: &System) {
+        for slot in self.peripherals.iter() {
+            if !(0x4007_8000..0x4007_8E00).contains(&slot.start)
+                || (slot.start - 0x4007_8000) % 0x100 != 0
+            {
+                continue;
+            }
+            if let Ok(mut b) = slot.peripheral.try_borrow_mut() {
+                b.tick(sys);
+            }
+        }
+    }
+
     fn bitbanding(addr: u32) -> Option<(u32, u8)> {
         if (0x4200_0000..0x4400_0000).contains(&addr) {
             let bit_number = (addr % 32) / 4;

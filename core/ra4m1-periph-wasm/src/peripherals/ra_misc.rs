@@ -210,6 +210,9 @@ impl Peripheral for RaAgt {
                 // Counter (re)starts from the programmed value on 0->1 start.
                 if !was_running && ncr & 1 != 0 {
                     self.set_counter(self.reload);
+                    crate::system::agt_running_delta(true);
+                } else if was_running && ncr & 1 == 0 {
+                    crate::system::agt_running_delta(false);
                 }
                 self.last_tick = instruction_count();
             } else {

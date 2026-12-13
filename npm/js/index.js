@@ -7,6 +7,20 @@
 //     // ESP32-S3 (variant 'wifi'; also allowed for 'minima' tooling):
 //     s3Wasm: ArrayBuffer,           // esp32sim.wasm bytes (host-supplied)
 //     s3Firmware: [{kind, data}],    // optional coprocessor images
+//     s3BleElf: Uint8Array,          // optional BLE virtual-controller
+//                                    // application ELF (esp32sim_ble_virtual);
+//                                    // for packets also load it kind 4 via
+//                                    // s3Firmware. See BLE-ARTIFACT.md.
+//     bleForward: 0|1|2,             // HCI forwarding mode (default 1
+//                                    // when s3BleElf present)
+//     s3GuestUart: true,             // guest-executed coprocessor: the
+//                                    // loaded S3 firmware terminates SCI1
+//                                    // itself (modem.js replaced by a
+//                                    // UART1 bridge; needs s3Firmware)
+//     s3Console: false,              // forward S3 guest console lines
+//                                    // to onLog as 's3-console: …'
+//                                    // (default false: worker still
+//                                    // drains but skips decoding)
 //     gateway: {...},                // modem gateway ops (default: NodeGateway in Node)
 //     onSerial: (text, channel) => {},
 //     onLog: (text) => {},
@@ -38,6 +52,13 @@ export { RPC_PROTOCOL, RA_HZ, S3_HZ, SCI_BASE, SCI_MODEM, SCI_SERIAL1 };
 export { PaceController, MatrixDecoder };
 
 const GW_METHODS = new Set(['scan', 'connect', 'send', 'available', 'recv', 'close', 'dns', 'udpBegin', 'udpPoll', 'udpSend', 'udpClose', 'tlsConnect', 'serverListen', 'serverAccept', 'serverEnd']);
+
+// Shared stateless codecs: decode() without {stream:true} fully resets
+// per call, so one instance is behaviour-identical to allocating a
+// TextDecoder per chunk (the per-slice _serial path did) — and a
+// Uint8Array input needs no copy-wrap before decode.
+const utf8Dec = new TextDecoder();
+const utf8Enc = new TextEncoder();
 
 const isNode = typeof process !== 'undefined' && !!process.versions?.node && typeof Worker !== 'undefined' ? false
   : typeof process !== 'undefined' && !!process.versions?.node;
@@ -85,6 +106,7 @@ export class UnoR4BoardSession {
     this.enumerateUsbOnStart = opts.enumerateUsb !== false && this.variant === 'minima';
     this.gateway = opts.gateway || null; // Node default resolved in _initWorkers
     this.hasS3 = this.variant === 'wifi' || !!opts.s3Wasm;
+    this.s3Console = !!opts.s3Console; // default false (see _onS3 slice)
 
     this.pace = new PaceController({ speed: this.speed });
     this.instr = 0;         // RA virtual instruction position
@@ -101,10 +123,15 @@ export class UnoR4BoardSession {
     this.rpcVirtual = [];   // virtual ms per modem command (req->reply stamp)
     this.rpcEvents = [];
     this.serialTail = '';   // last user-serial text (bounded)
+    this.s3Ble = null;      // {bleVirtualRc, bleForwardRc, bleForwarding} from S3 ready
+    // Bounded pump counters (getStats().pump): six numbers, incremented
+    // O(1) per RA slice/pollResult from already-known payload lengths.
+    this._pump = { slices: 0, sciChunks: 0, sciBytes: 0, modemChunks: 0, modemBytes: 0, polls: 0 };
     this.lastPoll = null;
     this._pollWaiters = [];
     this._closed = false;
     this._timer = null;
+    this._boundTick = () => this._tick(); // allocated once, reused per slice kick
     this._readyResolve = null;
     this.ready = new Promise((res) => { this._readyResolve = res; });
 
@@ -144,10 +171,35 @@ export class UnoR4BoardSession {
           ? (await import('node:fs')).readFileSync(s3Bytes).buffer
           : await (await fetch(s3Bytes)).arrayBuffer();
       }
+      if (!s3Bytes) {
+        // Bundled fork bridge build (esp32sim/ at repo root, see its
+        // README): the default when the host supplies nothing — no
+        // download at runtime. An explicit opts.s3Wasm always wins.
+        try {
+          const bundledUrl = urlOf('../../esp32sim/esp32sim-bridge.wasm');
+          if (isNode) {
+            const buf = (await import('node:fs')).readFileSync(bundledUrl);
+            s3Bytes = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+          } else {
+            s3Bytes = await (await fetch(bundledUrl)).arrayBuffer();
+          }
+        } catch { s3Bytes = null; }
+      }
+      // Same resolution as s3Wasm: bytes, or a path/URL string.
+      let bleElfBytes = opts.s3BleElf;
+      if (typeof bleElfBytes === 'string') {
+        bleElfBytes = isNode
+          ? (await import('node:fs')).readFileSync(bleElfBytes)
+          : await (await fetch(bleElfBytes)).arrayBuffer();
+      }
       this.s3.postMessage({
         type: 'init', wasm: s3Bytes ? new Uint8Array(s3Bytes) : null,
         board: opts.s3Board || 'none', flashMb: opts.s3FlashMb ?? 4,
         firmware: (opts.s3Firmware || []).map((f) => ({ kind: f.kind, data: new Uint8Array(f.data) })),
+        s3BleElf: bleElfBytes ? new Uint8Array(bleElfBytes) : undefined,
+        bleForward: opts.bleForward,
+        guestUart: !!opts.s3GuestUart,
+        s3Console: this.s3Console,
         mac: opts.mac
       });
     }
@@ -167,7 +219,7 @@ export class UnoR4BoardSession {
   }
 
   _startLoop() {
-    this._timer = setInterval(() => this._tick(), 2);
+    this._timer = setInterval(this._boundTick, 2);
     if (this._timer.unref) this._timer.unref();
   }
 
@@ -181,14 +233,24 @@ export class UnoR4BoardSession {
     // One in-flight slice per worker: bursts are synchronous in the
     // worker, so queueing runUntil faster than completion lets the
     // backlog (and modem reply latency) grow without bound.
-    if (!this._raInFlight && target > this.instr) {
+    // faultPc set (real pc, or -1 worker-error sentinel): the guest
+    // is wedged and runUntil cannot advance it — stop asking rather
+    // than spin slice round-trips forever (the worker still replies
+    // an error slice to any direct runUntil it is sent).
+    if (!this._raInFlight && target > this.instr && this.faultPc === null) {
       this._raInFlight = true;
       this.ra.postMessage({ type: 'runUntil', target });
     }
     if (this.hasS3 && !this._s3InFlight) {
-      this._s3InFlight = true;
-      const vSec = this.instr / RA_HZ;
-      this.s3.postMessage({ type: 'runUntil', targetCycles: Math.floor(vSec * S3_HZ) });
+      // Skip the round-trip when the S3 worker is already at/past the
+      // virtual target: its runUntil would return instantly with no
+      // cycle progress (pure postMessage + slice-reply churn, and the
+      // reply's microtask kick re-entered this tick).
+      const targetCycles = Math.floor((this.instr / RA_HZ) * S3_HZ);
+      if (targetCycles > this.s3Cycles) {
+        this._s3InFlight = true;
+        this.s3.postMessage({ type: 'runUntil', targetCycles });
+      }
     }
   }
 
@@ -201,20 +263,31 @@ export class UnoR4BoardSession {
         this.instr = m.instr;
         // Kick the next slice immediately when behind pace: waiting
         // for the 2ms tick would idle the worker between bursts and
-        // cap sustained MIPS below the 48MIPS realtime floor.
-        queueMicrotask(() => this._tick());
+        // cap sustained MIPS below the 48MIPS realtime floor. Not on
+        // a fault slice: the guest cannot advance, so an immediate
+        // re-ask would tight-loop slice round-trips at full rate.
+        if (m.fault === null || m.fault === undefined) queueMicrotask(this._boundTick);
         this.raBusyMs = m.busyMs; this.raWallMs += m.wallMs || 0;
         if (m.fault !== null && m.fault !== undefined) this.faultPc = m.fault;
+        // Pump counters ride the existing loops below (lengths are
+        // already materialised): no new allocation in the hot path.
+        this._pump.slices++;
         if (m.serialUsb && m.serialUsb.length) this._serial(m.serialUsb, 'usb');
-        if (m.sci) for (const [ch, bytes] of Object.entries(m.sci)) this._serial(bytes, 'sci' + ch);
+        if (m.sci) for (const ch of Object.keys(m.sci)) {
+          const b = m.sci[ch];
+          if (b && b.length) { this._pump.sciChunks++; this._pump.sciBytes += b.length; }
+          this._serial(b, 'sci' + ch);
+        }
         if (m.modemTx && m.modemTx.length) {
-          const bytes = new Uint8Array(m.modemTx);
+          this._pump.modemChunks++; this._pump.modemBytes += m.modemTx.length;
+          const bytes = m.modemTx instanceof Uint8Array ? m.modemTx : new Uint8Array(m.modemTx);
           if (!this.modemTxQ.push(bytes)) this.onLog(`modemTx queue full, dropped ${bytes.length}B`);
           this._flushModemToS3();
         }
         break;
       }
       case 'pollResult':
+        this._pump.polls++;
         this.lastPoll = m;
         this.matrix.feedWords(m.matrix || [], this.virtualSec() * 1000);
         for (const w of this._pollWaiters.splice(0)) w(m);
@@ -226,11 +299,27 @@ export class UnoR4BoardSession {
 
   _onS3(m) {
     switch (m.type) {
-      case 'ready': this._s3Ready = true; this.s3Hz = m.hz; this._maybeReady(); break;
-      case 'slice': this._s3InFlight = false; this.s3Cycles = m.cycles; this.s3BusyMs = m.busyMs; queueMicrotask(() => this._tick()); break;
-      case 'console': break;
+      case 'ready':
+        this._s3Ready = true; this.s3Hz = m.hz;
+        this.s3Ble = {
+          bleVirtualRc: m.bleVirtualRc ?? null,
+          bleForwardRc: m.bleForwardRc ?? null,
+          bleForwarding: m.bleForwarding ?? null,
+          guestUart: m.guestUart ?? null
+        };
+        this._maybeReady(); break;
+      case 'slice': {
+        this._s3InFlight = false; this.s3Cycles = m.cycles; this.s3BusyMs = m.busyMs; queueMicrotask(this._boundTick);
+        // S3 guest console lines (slice.console): forwarded only when
+        // the s3Console opt is on; default off the worker does not
+        // decode them at all (it still drains its outbox — see
+        // s3-worker drainConsole), so nothing is lost but work here.
+        if (this.s3Console && m.console) for (const line of m.console) this.onLog('s3-console: ' + line);
+        break;
+      }
+      case 'console': if (this.s3Console && m.text) this.onLog('s3-console: ' + m.text); break;
       case 'modemTx': {
-        const bytes = new Uint8Array(m.bytes);
+        const bytes = m.bytes instanceof Uint8Array ? m.bytes : new Uint8Array(m.bytes);
         const reqV = m.reqVtimeUs || 0;
         const vNowUs = (this.instr / RA_HZ) * 1e6;
         // Virtual RPC latency: request stamp -> reply stamp.
@@ -281,8 +370,11 @@ export class UnoR4BoardSession {
 
   _serial(bytes, channel) {
     if (!bytes.length) return;
-    const text = new TextDecoder().decode(new Uint8Array(bytes));
-    this.serialTail = (this.serialTail + text).slice(-QUEUE_LIMITS.serialRingBytes);
+    const text = utf8Dec.decode(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+    // Only slice (which forces a flattening copy of the whole tail)
+    // once over the bound; below it the cons-string concat is lazy.
+    const tail = this.serialTail + text;
+    this.serialTail = tail.length > QUEUE_LIMITS.serialRingBytes ? tail.slice(-QUEUE_LIMITS.serialRingBytes) : tail;
     try { this.onSerial(text, channel); } catch {}
   }
 
@@ -299,7 +391,7 @@ export class UnoR4BoardSession {
    *  which runs on start) — falls back to SCI Serial1 channel if the
    *  caller passes {channel:'sci2'}. WiFi: variant Serial is SCI9. */
   injectSerial(data, { channel } = {}) {
-    const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
+    const bytes = typeof data === 'string' ? utf8Enc.encode(data) : data instanceof Uint8Array ? data : new Uint8Array(data);
     if (channel === 'sci1' || channel === 'sci2' || channel === 'sci3') {
       const ch = { sci1: 1, sci2: 2, sci3: 3 }[channel];
       this.ra.postMessage({ type: 'injectSci', channel: ch, bytes });
@@ -366,6 +458,8 @@ export class UnoR4BoardSession {
         s3BusyPct: wallSec > 0 ? (this.s3BusyMs / 1000 / wallSec) * 100 : 0
       },
       faultPc: this.faultPc,
+      s3Ble: this.s3Ble,
+      pump: { ...this._pump },
       serialTail: this.serialTail
     };
   }

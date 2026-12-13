@@ -12,7 +12,7 @@
 //        {type:'adc', channel, value} | {type:'button', line, falling} |
 //        {type:'poll'} | {type:'enumerateUsb'} | {type:'close'}
 //   out: {type:'ready'} | {type:'slice', executed, instr, busyMs,
-//         serialUsb, sci:{ch:[...]}, modemTx, fault} |
+//         serialUsb, sci:{ch:Uint8Array}, modemTx, fault} |
 //        {type:'pollResult', pins, dac, matrix} | {type:'log', text}
 
 import { RA_QUANTUM, SCI_BASE, SCI_MODEM, SCI_SERIAL1 } from './rpc.js';
@@ -36,6 +36,7 @@ let board = null;  // UnoR4Minima (or WasmCpu fallback shape)
 let executed = 0;  // cumulative executed instructions (virtual clock)
 let busyMs = 0;
 let faulted = false;
+let runError = null; // latched first runUntil/init failure (wedged worker)
 let usbOutPipe = 1; // discovered by enumerateUsb (bulk OUT pipe)
 let inboxSerial = []; // user serial bytes awaiting injection (usb path)
 let inboxModem = [];  // modem reply bytes awaiting SCI1 injection
@@ -53,19 +54,24 @@ function pump(n) {
 }
 
 function drainRx() {
+  // Fast path (the common per-chunk case): no RX pending anywhere.
+  if (!inboxModem.length && !inboxSerial.length && inboxSci.size === 0) return;
   if (inboxModem.length) {
-    const all = concat(inboxModem); inboxModem = [];
+    // Single-chunk case needs no copy: every consumer below only
+    // reads the bytes (uart_rx_byte per byte; usb_rx_inject copies
+    // into wasm memory in the glue), and the chunk is worker-owned.
+    const all = inboxModem.length === 1 ? inboxModem[0] : concat(inboxModem); inboxModem = [];
     let okCount = 0;
     for (const b of all) { if (G.uart_rx_byte(SCI_BASE(SCI_MODEM), b)) okCount++; }
     if (globalThis.__R4DBG) send({ type: 'log', text: `drainRx modem ${all.length}B ok=${okCount}` });
   }
   for (const [ch, chunks] of inboxSci) {
-    const all = concat(chunks);
+    const all = chunks.length === 1 ? chunks[0] : concat(chunks);
     for (const b of all) G.uart_rx_byte(SCI_BASE(ch), b);
   }
   inboxSci.clear();
   if (inboxSerial.length && usbOutPipe !== null) {
-    const all = concat(inboxSerial); inboxSerial = [];
+    const all = inboxSerial.length === 1 ? inboxSerial[0] : concat(inboxSerial); inboxSerial = [];
     try { G.usb_rx_inject(usbOutPipe, all); } catch { /* pipe not enumerated yet: bytes held by caller retry */ }
   }
 }
@@ -82,9 +88,13 @@ function concat(chunks) {
  *  flushing RX/TX at slice boundaries (the quantum-sync point). */
 function runUntil(target) {
   const t0 = nowMs();
-  const sci = {};
-  let modemTx = [];
-  let serialUsb = [];
+  // Accumulate raw Uint8Array chunks per output and join once at the
+  // slice end: the old push(...bytes) spread every TX byte into a
+  // plain number[] (per-byte boxing, structured-clone of element
+  // arrays, arg-count risk on large drains).
+  const sciChunks = {};
+  let modemChunks = [];
+  let usbChunks = [];
   // Cap one burst at 50 ms virtual: pace targets can run far ahead of
   // the engine when the guest outpaces host MIPS at >1x speeds, and an
   // uncapped burst would starve RX injection (and host messages) for
@@ -111,28 +121,78 @@ function runUntil(target) {
     }
     // Drain this slice's outputs.
     const usb = G.usb_take_tx();
-    if (usb.length) serialUsb.push(...usb);
+    if (usb.length) usbChunks.push(usb);
     for (let ch = 0; ch < 10; ch++) {
       const bytes = G.sci_take_tx(SCI_BASE(ch));
       if (!bytes.length) continue;
-      if (ch === SCI_MODEM) modemTx.push(...bytes);
-      else (sci[ch] ||= []).push(...bytes);
+      if (ch === SCI_MODEM) modemChunks.push(bytes);
+      else (sciChunks[ch] ||= []).push(bytes);
     }
     const fc = board.fault_pc();
     if (fc !== 0xFFFFFFFF) { faulted = true; break; }
   }
-  busyMs += 0; // pump() already accounted
+  const joinChunks = (chunks) => chunks.length === 0 ? [] : chunks.length === 1 ? chunks[0] : concat(chunks);
+  const sci = {};
+  for (const ch of Object.keys(sciChunks)) sci[ch] = joinChunks(sciChunks[ch]);
   return {
     type: 'slice',
     executed,
     instr: executed,
     busyMs: Math.round(busyMs * 10) / 10,
     wallMs: nowMs() - t0,
-    serialUsb,
+    serialUsb: joinChunks(usbChunks),
     sci,
-    modemTx,
+    modemTx: joinChunks(modemChunks),
     fault: faulted ? board.fault_pc() : null
   };
+}
+
+function currentFaultPc() {
+  try {
+    if (board && typeof board.fault_pc === 'function') {
+      const f = board.fault_pc();
+      if (f !== null && f !== undefined && f !== 0xFFFFFFFF && f !== -1) return f;
+    }
+  } catch { /* wedged board: fall through to the sentinel */ }
+  return -1;
+}
+
+function errorSlice(t0) {
+  return {
+    type: 'slice',
+    executed,
+    instr: executed,
+    busyMs: Math.round(busyMs * 10) / 10,
+    wallMs: nowMs() - t0,
+    serialUsb: [],
+    sci: {},
+    modemTx: [],
+    fault: currentFaultPc()
+  };
+}
+
+/** runUntil with wedge-proofing. A stale/mismatched pkg (e.g. one
+ *  lacking sci_take_tx) used to throw inside runUntil: the outer
+ *  catch posted only a log, so no slice ever returned, the host's
+ *  _raInFlight never cleared, and the session hung silently at
+ *  instr=0. Now any throw posts a log AND a slice reply (fault =
+ *  live fault pc, or -1 when there is none) so the host clears
+ *  in-flight and can report faultPc. The first failure latches:
+ *  later runUntil calls reply the same error slice immediately,
+ *  without re-throwing or re-logging on every host pace tick
+ *  (a wedged guest cannot recover; only a fresh init clears it).
+ *  Success path is runUntil() unchanged. */
+function runUntilGuarded(target) {
+  const t0 = nowMs();
+  if (runError) return errorSlice(t0);
+  try {
+    return runUntil(target);
+  } catch (e) {
+    runError = String((e && e.stack) || e);
+    faulted = true;
+    send({ type: 'log', text: 'ra-worker runUntil failed: ' + runError });
+    return errorSlice(t0);
+  }
 }
 
 /* ---- USB-CDC virtual-host enumeration, replicated from the engine
@@ -207,20 +267,26 @@ async function init(msg) {
                          : board.load_firmware(fw, msg.appBase ?? 0x4000);
   board.reset_cpu(sp, pc);
   board.set_deliver_irqs(true);
-  executed = 0; busyMs = 0; faulted = false;
+  executed = 0; busyMs = 0; faulted = false; runError = null;
   send({ type: 'ready', boardInfo: G.board_info ? G.board_info() : null });
 }
 
 onPortMessage = (m) => {
   try {
     switch (m.type) {
-      case 'init': init(m).catch((e) => send({ type: 'log', text: 'init failed: ' + (e.stack || e) })); break;
-      case 'runUntil': send(runUntil(m.target)); break;
-      case 'injectSerial': inboxSerial.push(new Uint8Array(m.bytes)); break;
-      case 'injectModem': inboxModem.push(new Uint8Array(m.bytes)); break;
+      // Init failure posts the log (as before) and latches runError,
+      // so a following runUntil replies an error slice (fault -1)
+      // instead of throwing on the null board and wedging the host.
+      case 'init': init(m).catch((e) => { runError = String((e && e.stack) || e); send({ type: 'log', text: 'init failed: ' + ((e && e.stack) || e) }); }); break;
+      case 'runUntil': send(runUntilGuarded(m.target)); break;
+      // A Uint8Array arriving here is already a worker-owned copy
+      // (structured clone / V8 serializer at postMessage time), so
+      // re-wrapping it would only copy the bytes a second time.
+      case 'injectSerial': inboxSerial.push(m.bytes instanceof Uint8Array ? m.bytes : new Uint8Array(m.bytes)); break;
+      case 'injectModem': inboxModem.push(m.bytes instanceof Uint8Array ? m.bytes : new Uint8Array(m.bytes)); break;
       case 'injectSci': {
         const arr = inboxSci.get(m.channel) || [];
-        arr.push(new Uint8Array(m.bytes));
+        arr.push(m.bytes instanceof Uint8Array ? m.bytes : new Uint8Array(m.bytes));
         inboxSci.set(m.channel, arr);
         break;
       }
@@ -231,7 +297,7 @@ onPortMessage = (m) => {
         send({ type: 'buttonResult', r });
         break;
       }
-      case 'enumerateUsb': enumerateUsb(); send(runUntil(executed)); break;
+      case 'enumerateUsb': enumerateUsb(); send(runUntilGuarded(executed)); break;
       case 'poll': {
         const pins = [];
         for (let p = 0; p < 20; p++) pins.push(G.gpio_read_pin(p));

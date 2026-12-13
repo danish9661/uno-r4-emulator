@@ -512,7 +512,15 @@ export class WifiS3ModemServer {
         }
         case 'SETCAROOT': {
           const sock = parseInt(args[0], 10);
-          const size = parseInt(args[1], 10);
+          // No-size form (WiFiSSLClient::connect with _root_ca==nullptr,
+          // WiFiS3 1.6.0): "configure default root ca bundle" — the real
+          // coprocessor answers OK with no payload following. Answering
+          // ERROR here made every default-CA WiFiSSLClient::connect()
+          // wait out its 10 s timeout and fail before SSLCLIENTCONNECT.
+          const size = args[1] === undefined ? 0 : parseInt(args[1], 10);
+          if (size === 0) {
+            this.reply(cmd, '', reqV); evt({ op: 'setCaRootDefault', sock }); break;
+          }
           if (!Number.isFinite(size) || size < 0 || size > MODEM_LIMITS.maxPayload) {
             this.replyErr(reqV); evt({ op: 'caroot-too-large', sock, size }); break;
           }

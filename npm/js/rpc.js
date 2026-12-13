@@ -53,6 +53,17 @@ export class BoundedBytes {
   }
   takeAll() {
     if (!this.chunks.length) return new Uint8Array(0);
+    if (this.chunks.length === 1) {
+      // Single-chunk fast path: hand over the chunk itself instead of
+      // copying it. Ownership contract for push()ers: arrays pushed
+      // here are never mutated after push (index.js creates a fresh
+      // array per modem message), and takeAll drops the queue's only
+      // reference — the returned array is exclusively the caller's.
+      const out = this.chunks[0];
+      this.chunks.length = 0;
+      this.bytes = 0;
+      return out;
+    }
     const out = new Uint8Array(this.bytes);
     let o = 0;
     for (const c of this.chunks) { out.set(c, o); o += c.length; }

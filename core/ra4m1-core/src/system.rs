@@ -545,6 +545,64 @@ pub fn reset_event_routing() {
     for d in DELSR_MIRROR.iter() {
         d.store(0xFFFF, Ordering::Relaxed);
     }
+    AGT_RUNNING.store(0, Ordering::Relaxed);
+    GPT_RUNNING.store(0, Ordering::Relaxed);
+}
+// AGT channels currently started (TSTART transitions in RaAgt writes).
+// The CPU loop advances AGTs at its 64-instruction publishing points
+// while any is running, so 1 ms underflow IRQs are delivered per
+// period instead of coalescing into the single NVIC pending bit when
+// a coarse driver chunk (480k instr = 10 periods) spans many periods
+// between peripheral ticks — coalescing made guest millis()/delay()
+// lag ~10x under catch-up bursts (proven 2026-12-13, Node pace repro:
+// prints stalled at ~10 virtual s while instructions spun in delay()).
+pub static AGT_RUNNING: AtomicU32 = AtomicU32::new(0);
+pub fn agt_any_running() -> bool {
+    AGT_RUNNING.load(Ordering::Relaxed) != 0
+}
+pub fn agt_running_delta(started: bool) {
+    if started {
+        AGT_RUNNING.fetch_add(1, Ordering::Relaxed);
+    } else {
+        // Saturating dec: reset stores 0 without per-channel stops.
+        let mut cur = AGT_RUNNING.load(Ordering::Relaxed);
+        while cur > 0 {
+            match AGT_RUNNING.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+// GPT channels currently started (CST/CSTRT transitions in RaGpt writes
+// and the ELC GPT_A link). RaGpt::advance already walks every wrap and
+// raises each compare/overflow with its true timestamp, but the NVIC
+// pending bit coalesces repeats raised inside one coarse tick: a 480k
+// driver chunk spanning ~240 PWM periods (or ~440 tone periods at
+// 440 Hz) delivered ONE compare/overflow IRQ, stretching guest
+// interrupt cadence exactly like the AGT millis bug. Model-time GPT
+// periods are short - prescalers are ignored, so GTPR holds prescaled
+// ticks (SoftwareSerial bit ~78 instr at /64, PWM ~2000, tone ~109k) -
+// so the CPU loop advances all GPTs at every 64-instruction publishing
+// point while any is running, letting the per-instruction interrupt
+// check take each period's IRQ before the next raise.
+pub static GPT_RUNNING: AtomicU32 = AtomicU32::new(0);
+pub fn gpt_any_running() -> bool {
+    GPT_RUNNING.load(Ordering::Relaxed) != 0
+}
+pub fn gpt_running_delta(started: bool) {
+    if started {
+        GPT_RUNNING.fetch_add(1, Ordering::Relaxed);
+    } else {
+        // Saturating dec: reset stores 0 without per-channel stops.
+        let mut cur = GPT_RUNNING.load(Ordering::Relaxed);
+        while cur > 0 {
+            match GPT_RUNNING.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 // DMAC event units queued-but-not-executed per channel. The mem path
 // decrements on execution; the DMAC completes a channel (DTE clear +

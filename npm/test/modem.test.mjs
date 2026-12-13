@@ -194,6 +194,27 @@ test('tls: begin/connect/send/receive/close over the modem grammar', async () =>
   assert.match(text(), /\+SSLCLIENTCLOSE: \r\nOK\r\n/);
 });
 
+test('tls: SETCAROOT no-size (default CA) OK, sized payload discarded OK', async () => {
+  // WiFiSSLClient::connect (WiFiS3 1.6.0): _root_ca==nullptr sends
+  // AT+SETCAROOT=<sock> with NO size/payload ("default root ca bundle")
+  // and modem.write() parses the +SETCAROOT reply expecting OK.
+  // Sized form (<sock>,<size>) is followed by raw passthrough bytes.
+  const { server, text, events } = rig();
+  const feed = async (str, v) => { server.feed(enc.encode(str), v); await tick(); };
+  await feed('AT+SETCAROOT=0\r\n', 1000);
+  assert.match(text(), /\+SETCAROOT: \r\nOK\r\n/);
+  assert.ok(events.some((e) => e.op === 'setCaRootDefault' && e.sock === 0), JSON.stringify(events));
+  await feed('AT+SETCAROOT=0,0\r\n', 1500);
+  assert.equal((text().match(/\+SETCAROOT: \r\nOK\r\n/g) || []).length, 2, text());
+  server.feed(enc.encode('AT+SETCAROOT=1,5\r\nHELLO'), 2000);
+  await tick();
+  assert.equal((text().match(/\+SETCAROOT: \r\nOK\r\n/g) || []).length, 2, text());
+  assert.match(text(), /OK\r\nOK\r\n$/);
+  // Oversize sized form still rejected.
+  await feed('AT+SETCAROOT=2,999999999\r\n', 3000);
+  assert.match(text(), /ERROR\r\n/);
+});
+
 test('server: listen/accept/write/end over the modem grammar', async () => {
   const sentTo = [];
   let accepted = false;
@@ -212,6 +233,110 @@ test('server: listen/accept/write/end over the modem grammar', async () => {
   assert.deepEqual(sentTo, [{ sock: 1, text: 'hello' }]);
   await feed('AT+SERVEREND=0\r\n', 4000);
   assert.match(text(), /\+SERVEREND: \r\nOK\r\n/);
+});
+
+test('gateway: live WiFiServer round-trip through modem grammar + NodeGateway', async () => {
+  // Item-2 gap this closes: the stub-ops test above proves the grammar
+  // against fake ops, and the direct-gateway test below proves
+  // NodeGateway sockets, but neither chained the real modem endpoint
+  // (WifiS3ModemServer) to a real NodeGateway listening socket.
+  // WiFiS3 (WiFiServer.cpp, ArduinoCore-renesas 1.6.0) has no
+  // +SERVERRECEIVE command: available()/accept() return a WiFiClient
+  // bound to the accepted client sock, and that client's reads use
+  // +AVAILABLE/+CLIENTRECEIVE — exactly the path exercised here.
+  const net = await import('node:net');
+  const { NodeGateway } = await import('../js/gateway-node.js');
+  const gw = new NodeGateway();
+  const out = [];
+  const server = new WifiS3ModemServer({
+    scan: () => gw.scan(),
+    connect: (s, h, p) => gw.connect(s, h, p),
+    send: (s, b) => gw.send(s, b),
+    available: (s) => gw.available(s),
+    recv: (s, m) => gw.recv(s, m),
+    close: (s) => gw.close(s),
+    dns: (h) => gw.dns(h),
+    serverListen: (s, p) => gw.serverListen(s, p),
+    serverAccept: (srv, c) => gw.serverAccept(srv, c),
+    serverEnd: (s) => gw.serverEnd(s)
+  }, { onTx: (bytes) => out.push(dec.decode(bytes)), onEvent: () => {} });
+  const text = () => out.join('');
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Bounded wait: feed `cmd` (once per attempt) until a reply since
+  // `mark` contains `needle`; fail with the transcript, never hang.
+  async function feedUntil(cmd, needle, timeoutMs = 5000) {
+    const t0 = Date.now();
+    for (;;) {
+      const mark = text().length;
+      server.feed(enc.encode(cmd), 1000 + (Date.now() - t0));
+      const hit = await (async () => {
+        while (Date.now() - t0 < timeoutMs) {
+          if (text().slice(mark).includes(needle)) return true;
+          await sleep(20);
+        }
+        return false;
+      })();
+      if (hit) return text().slice(mark);
+      assert.ok(Date.now() - t0 < timeoutMs, `timed out waiting for ${needle} after ${cmd}; transcript:\n${text()}`);
+    }
+  }
+  let client = null;
+  try {
+    // Free TCP port (probe, then release for the gateway to listen on).
+    const probe = net.createServer();
+    await new Promise((r) => probe.listen(0, '127.0.0.1', r));
+    const port = probe.address().port;
+    await new Promise((r) => probe.close(r));
+
+    // BEGINSERVER -> gateway really listens on `port`.
+    await feedUntil(`AT+BEGINSERVER=${port}\r\n`, '+BEGINSERVER: 0\r\nOK\r\n');
+
+    // External TCP client connects to the gateway listener and speaks.
+    client = net.connect({ host: '127.0.0.1', port });
+    const receivedByClient = [];
+    client.on('data', (d) => receivedByClient.push(dec.decode(d)));
+    await new Promise((r, rej) => { client.once('connect', r); client.once('error', rej); });
+    client.write('ping-from-client');
+
+    // SERVERAVAILABLE performs the accept inside the gateway pending
+    // queue (modem allocates client sock 1); poll bounded until it lands.
+    let accepted = false;
+    for (let i = 0; i < 100 && !accepted; i++) {
+      const mark = text().length;
+      server.feed(enc.encode('AT+SERVERAVAILABLE=0\r\n'), 2000 + i);
+      await sleep(30);
+      accepted = text().slice(mark).includes('+SERVERAVAILABLE: 1\r\nOK\r\n');
+    }
+    assert.equal(accepted, true, 'SERVERAVAILABLE accepted client sock 1; transcript:\n' + text());
+
+    // Client -> guest: AVAILABLE on the accepted sock, then sized receive.
+    // (Polled like SERVERAVAILABLE: early replies may legitimately be 0
+    // while the client's bytes are still in flight to the gateway.)
+    let avail = false;
+    for (let i = 0; i < 100 && !avail; i++) {
+      const mark = text().length;
+      server.feed(enc.encode('AT+AVAILABLE=1\r\n'), 2500 + i);
+      await sleep(30);
+      avail = text().slice(mark).includes('+AVAILABLE: 16\r\nOK\r\n');
+    }
+    assert.equal(avail, true, 'AVAILABLE=1 reported the 16 client bytes; transcript:\n' + text());
+    const recvReply = await feedUntil('AT+CLIENTRECEIVE=1,64\r\n', '|ping-from-clientOK\r\n');
+    assert.ok(recvReply.includes('|ping-from-clientOK'), recvReply);
+
+    // Guest -> client: SERVERWRITE on the server sock routes (modem
+    // lastClient) to the accepted gateway socket; the external
+    // client must receive the bytes on its real TCP connection.
+    server.feed(enc.encode('AT+SERVERWRITE=0,5\r\nhello'), 3000);
+    const t0 = Date.now();
+    while (Date.now() - t0 < 5000 && !receivedByClient.join('').includes('hello')) await sleep(20);
+    assert.ok(receivedByClient.join('').includes('hello'),
+      `external client should receive SERVERWRITE bytes, got: ${receivedByClient.join('')}`);
+
+    await feedUntil('AT+SERVEREND=0\r\n', '+SERVEREND: \r\nOK\r\n');
+  } finally {
+    if (client) client.destroy();
+    gw.closeAll();
+  }
 });
 
 test('gateway: live TCP server accept + echo via NodeGateway', async () => {
@@ -260,6 +385,226 @@ test('gateway: live TCP server accept + echo via NodeGateway', async () => {
     client.destroy();
   } finally {
     srv.close();
+    gw.closeAll();
+  }
+});
+
+test('gateway: live UDP echo through modem grammar + NodeGateway dgram', async () => {
+  // Node-level proof cell (item 3): the stub-ops test above proves the
+  // UDP grammar against fake ops; this chains the real modem endpoint
+  // to NodeGateway's real dgram socket and a local dgram echo server:
+  // UDPBEGIN -> UDPBEGINPACKETIP -> UDPWRITE -> UDPENDPACKET ->
+  // (echo datagram back) -> UDPPARSE -> UDPREAD (sized) + remote addr.
+  // A compiled WiFiUdp sketch e2e cell remains a separate backlog item.
+  const dgram = await import('node:dgram');
+  const { NodeGateway } = await import('../js/gateway-node.js');
+  const gw = new NodeGateway();
+  const out = [];
+  const server = new WifiS3ModemServer({
+    scan: () => gw.scan(),
+    connect: (s, h, p) => gw.connect(s, h, p),
+    send: (s, b) => gw.send(s, b),
+    available: (s) => gw.available(s),
+    recv: (s, m) => gw.recv(s, m),
+    close: (s) => gw.close(s),
+    dns: (h) => gw.dns(h),
+    udpBegin: (s, p, a) => gw.udpBegin(s, p, a),
+    udpPoll: (s) => gw.udpPoll(s),
+    udpSend: (s, h, p, b) => gw.udpSend(s, h, p, b),
+    udpClose: (s) => gw.udpClose(s)
+  }, { onTx: (bytes) => out.push(dec.decode(bytes)), onEvent: () => {} });
+  const text = () => out.join('');
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Single-shot command: feed once, bounded-wait for the reply.
+  async function feedOnce(cmd, needle, timeoutMs = 5000) {
+    const mark = text().length;
+    server.feed(enc.encode(cmd), 1000 + mark);
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      if (text().slice(mark).includes(needle)) return text().slice(mark);
+      await sleep(20);
+    }
+    assert.fail(`timed out waiting for ${needle} after ${cmd}; transcript:\n${text()}`);
+  }
+  // Polling command (UDPPARSE may legitimately answer 0 until the echo
+  // datagram lands in the gateway queue): re-feed bounded until needle.
+  async function feedPoll(cmd, needle, timeoutMs = 5000) {
+    const mark = text().length;
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      server.feed(enc.encode(cmd), 2000 + (Date.now() - t0));
+      await sleep(30);
+      if (text().slice(mark).includes(needle)) return text().slice(mark);
+    }
+    assert.fail(`timed out polling for ${needle} after ${cmd}; transcript:\n${text()}`);
+  }
+
+  // Local dgram echo server on an ephemeral port.
+  const echo = dgram.createSocket('udp4');
+  echo.on('message', (data, rinfo) => {
+    echo.send(`echo:${data.toString()}`, rinfo.port, rinfo.address);
+  });
+  await new Promise((r) => echo.bind(0, '127.0.0.1', r));
+  const echoPort = echo.address().port;
+  // Free UDP port for the modem socket (probe, then release).
+  const probe = dgram.createSocket('udp4');
+  await new Promise((r) => probe.bind(0, '127.0.0.1', r));
+  const localPort = probe.address().port;
+  await new Promise((r) => probe.close(r));
+
+  try {
+    await feedOnce(`AT+UDPBEGIN=${localPort}\r\n`, '+UDPBEGIN: 0\r\nOK\r\n');
+    await feedOnce(`AT+UDPBEGINPACKETIP=0,${echoPort},127.0.0.1\r\n`, '+UDPBEGINPACKETIP: \r\nOK\r\n');
+    server.feed(enc.encode('AT+UDPWRITE=0,5\r\nping!'), 3000);
+    await feedOnce('AT+UDPENDPACKET=0\r\n', '+UDPENDPACKET: \r\nOK\r\n');
+
+    await feedPoll('AT+UDPPARSE=0\r\n', '+UDPPARSE: 10\r\nOK\r\n');
+    const readReply = await feedOnce('AT+UDPREAD=0,64\r\n', '|echo:ping!OK\r\n');
+    assert.ok(readReply.includes('|echo:ping!OK'), readReply);
+    const ipReply = await feedOnce('AT+UDPREMOTEIP=0\r\n', '+UDPREMOTEIP: 127.0.0.1\r\nOK\r\n');
+    assert.ok(ipReply.includes('127.0.0.1'), ipReply);
+    const portReply = await feedOnce('AT+UDPREMOTEPORT=0\r\n', `+UDPREMOTEPORT: ${echoPort}\r\nOK\r\n`);
+    assert.ok(portReply.includes(String(echoPort)), portReply);
+
+    await feedOnce('AT+UDPSTOP=0\r\n', '+UDPSTOP: \r\nOK\r\n');
+  } finally {
+    gw.closeAll();
+    try { echo.close(); } catch {}
+  }
+});
+
+test('gateway: live TLS through modem grammar + NodeGateway tls.connect', async (t) => {
+  // Live TLS socket cell (CELLS2 item 3): chains the real modem
+  // endpoint (+SSL* grammar) to NodeGateway's real tls.connect
+  // (rejectUnauthorized:false) against a local self-signed TLS server
+  // generated fresh in /tmp via openssl. Skips cleanly when openssl
+  // is unavailable. Flow mirrors the real WiFiSSLClient guest
+  // sequence: SETCAROOT (no-size default CA) -> SSLBEGINCLIENT ->
+  // SSLCLIENTCONNECT -> SSLCLIENTSEND (raw passthrough) ->
+  // SSLAVAILABLE -> SSLCLIENTRECEIVE (sized) -> SSLCLIENTCLOSE.
+  const tls = await import('node:tls');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { NodeGateway } = await import('../js/gateway-node.js');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uno-tls-live-'));
+  const keyPath = path.join(dir, 'key.pem');
+  const certPath = path.join(dir, 'cert.pem');
+  try {
+    await promisify(execFile)('openssl', [
+      'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+      '-keyout', keyPath, '-out', certPath, '-days', '1',
+      '-subj', '/CN=localhost'
+    ], { timeout: 30000 });
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return t.skip('openssl unavailable: cannot generate self-signed TLS fixture');
+    assert.fail(`openssl cert generation failed: ${e.message}\n${e.stderr || ''}`);
+  }
+
+  const serverSeen = [];
+  const tlsServer = tls.createServer(
+    { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) },
+    (sock) => {
+      sock.on('data', (d) => {
+        serverSeen.push(d.toString());
+        sock.write(`tls-ok:${d.toString()}`);
+      });
+      sock.on('error', () => {});
+    }
+  );
+  tlsServer.on('error', () => {});
+  await new Promise((r) => tlsServer.listen(0, '127.0.0.1', r));
+  const port = tlsServer.address().port;
+
+  const gw = new NodeGateway();
+  const out = [];
+  const server = new WifiS3ModemServer({
+    scan: () => gw.scan(),
+    connect: (s, h, p) => gw.connect(s, h, p),
+    send: (s, b) => gw.send(s, b),
+    available: (s) => gw.available(s),
+    recv: (s, m) => gw.recv(s, m),
+    close: (s) => gw.close(s),
+    dns: (h) => gw.dns(h),
+    tlsConnect: (s, h, p) => gw.tlsConnect(s, h, p)
+  }, { onTx: (bytes) => out.push(dec.decode(bytes)), onEvent: () => {} });
+  const text = () => out.join('');
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function feedOnce(cmd, needle, timeoutMs = 10000) {
+    const mark = text().length;
+    server.feed(enc.encode(cmd), 1000 + mark);
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      if (text().slice(mark).includes(needle)) return text().slice(mark);
+      await sleep(20);
+    }
+    assert.fail(`timed out waiting for ${needle} after ${cmd}; transcript:\n${text()}`);
+  }
+  try {
+    await feedOnce('AT+SETCAROOT=0\r\n', '+SETCAROOT: \r\nOK\r\n');
+    await feedOnce('AT+SSLBEGINCLIENT\r\n', '+SSLBEGINCLIENT: 0\r\nOK\r\n');
+    await feedOnce(`AT+SSLCLIENTCONNECT=0,127.0.0.1,${port},5000\r\n`, '+SSLCLIENTCONNECT: \r\nOK\r\n');
+
+    const payload = 'hello-tls';
+    server.feed(enc.encode(`AT+SSLCLIENTSEND=0,${payload.length}\r\n${payload}`), 4000);
+    // Payload passthrough is acked once consumed; the TLS server's
+    // reply may land before/after that OK, so bound-wait on the
+    // server having seen the plaintext instead of a fixed reply.
+    let sentOk = false;
+    const t0 = Date.now();
+    while (Date.now() - t0 < 10000) {
+      if (serverSeen.join('').includes(payload)) { sentOk = true; break; }
+      await sleep(20);
+    }
+    assert.ok(sentOk, `TLS server should see plaintext ${payload}, saw: ${serverSeen.join('')}`);
+
+    // Poll SSLAVAILABLE until the sized reply bytes are buffered.
+    let avail = 0;
+    const t1 = Date.now();
+    while (Date.now() - t1 < 10000 && avail === 0) {
+      const mark = text().length;
+      server.feed(enc.encode('AT+SSLAVAILABLE=0\r\n'), 5000 + (Date.now() - t1));
+      await sleep(30);
+      const m = text().slice(mark).match(/\+SSLAVAILABLE: (\d+)\r\nOK\r\n/);
+      if (m) avail = parseInt(m[1], 10);
+    }
+    assert.ok(avail > 0, `SSLAVAILABLE should report reply bytes; transcript:\n${text()}`);
+
+    const recvReply = await feedOnce('AT+SSLCLIENTRECEIVE=0,64\r\n', '|tls-ok:hello-tlsOK\r\n');
+    assert.ok(recvReply.includes('|tls-ok:hello-tlsOK'), recvReply);
+    await feedOnce('AT+SSLCLIENTCLOSE=0\r\n', '+SSLCLIENTCLOSE: \r\nOK\r\n');
+  } finally {
+    gw.closeAll();
+    try { tlsServer.close(); } catch {}
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('gateway: live DNS localhost through +GETHOSTBYNAME grammar + NodeGateway.dns', async () => {
+  // Live DNS cell (CELLS2 item 4): the stub-ops 'dns lookup' test
+  // above proves the grammar against a fake resolver; this chains
+  // the real modem endpoint to NodeGateway.dns (node:dns.lookup)
+  // for 'localhost'. The resolved family is host-dependent
+  // (127.0.0.1 or ::1), so assert a loopback address either way.
+  const { NodeGateway } = await import('../js/gateway-node.js');
+  const gw = new NodeGateway();
+  const out = [];
+  const server = new WifiS3ModemServer({
+    dns: (h) => gw.dns(h)
+  }, { onTx: (bytes) => out.push(dec.decode(bytes)), onEvent: () => {} });
+  const text = () => out.join('');
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    server.feed(enc.encode('AT+GETHOSTBYNAME=localhost\r\n'), 1000);
+    const t0 = Date.now();
+    while (Date.now() - t0 < 10000 && !text().includes('+GETHOSTBYNAME:')) await sleep(20);
+    const body = text();
+    assert.match(body, /\+GETHOSTBYNAME: (127\.0\.0\.1|::1)\r\nOK\r\n/,
+      `expected loopback (127.0.0.1 or ::1) for localhost; transcript:\n${body}`);
+  } finally {
     gw.closeAll();
   }
 });

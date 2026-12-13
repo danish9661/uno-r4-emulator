@@ -1,6 +1,7 @@
 target/
 **/target/
 *.wasm
+!esp32sim/esp32sim-bridge.wasm
 *.wat
 pkg/
 demo/fw/

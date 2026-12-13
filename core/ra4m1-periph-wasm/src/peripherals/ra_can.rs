@@ -364,9 +364,27 @@ impl RaCan {
     }
 }
 
+impl RaCan {
+    /// Complete a pending TX request promptly (SENTDATA+SDST) when the
+    /// mailbox engine is in operation mode. Silicon finishes a frame in
+    /// tens of microseconds; waiting for the next coarse driver tick
+    /// (up to 10 ms virtual) let guest driver timeouts (millis-based)
+    /// expire before TX completion was ever visible. Called on reads
+    /// only: writes must not race mailbox configuration (the model
+    /// contract is "tick completes the frame" for the loopback proofs).
+    fn advance(&mut self, sys: &System) {
+        if self.canm() == 0 {
+            if let Some(n) = self.pending_tx {
+                self.deliver_tx(sys, n);
+            }
+        }
+    }
+}
+
 impl Peripheral for RaCan {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
-    fn read(&mut self, _sys: &System, offset: u32) -> u32 {
+    fn read(&mut self, sys: &System, offset: u32) -> u32 {
+        self.advance(sys);
         let o = (offset & !3) as usize;
         let mut w = [0u8; 4];
         for k in 0..4 {

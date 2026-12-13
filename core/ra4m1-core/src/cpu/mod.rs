@@ -1088,6 +1088,29 @@ impl Cpu {
                 if !listened.is_empty() {
                     sys.p.advance_gpts(sys, &listened);
                 }
+                // Exact-phase AGT advance (see system::AGT_RUNNING):
+                // 1 ms underflow periods are 48000 instructions; this
+                // 4096-instruction cadence (checked below at the same
+                // block) keeps raises from coalescing into one pending
+                // bit across coarse chunks without delivering every
+                // underflow at its exact phase point.
+                if done & 4095 == 0 && crate::system::agt_any_running() {
+                    sys.p.advance_agts(sys);
+                }
+                // Exact-phase GPT advance (see system::GPT_RUNNING):
+                // every 64-instruction publishing point while any GPT
+                // runs. Unlike AGT (48k periods, 4096 cadence enough),
+                // model-time GPT periods run as low as ~78 instructions
+                // (prescalers ignored: GTPR holds prescaled ticks, e.g.
+                // SoftwareSerial bits, bare-metal GTPR=100), and the
+                // 24 kHz PWM period is ~2000 - a 4096 cadence would
+                // still coalesce whole periods into one NVIC pending
+                // bit. 64 matches the DMAC-listened GPT cadence above;
+                // the per-instruction interrupt check below then takes
+                // each period's IRQ before the next advance.
+                if crate::system::gpt_any_running() {
+                    sys.p.advance_gpts_all(sys);
+                }
                 // Drain staged DMA/DTC transfers (atomic-guarded, free
                 // when idle): event-triggered engines like DTC complete
                 // here, not on peripheral ticks (which own no RAM).
