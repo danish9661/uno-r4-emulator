@@ -176,9 +176,9 @@ export class UnoR4BoardSession {
         // README): the default when the host supplies nothing — no
         // download at runtime. An explicit opts.s3Wasm always wins.
         // Repo layout first (../../esp32sim/), then the published
-        // package layout (./vendor/ inside npm/, copied in by
+        // package layout (../vendor/ inside npm/, copied in by
         // .github/workflows/publish.yml at pack time).
-        for (const rel of ['../../esp32sim/esp32sim-bridge.wasm', './vendor/esp32sim-bridge.wasm']) {
+        for (const rel of ['../../esp32sim/esp32sim-bridge.wasm', '../vendor/esp32sim-bridge.wasm']) {
           try {
             const bundledUrl = urlOf(rel);
             if (isNode) {
