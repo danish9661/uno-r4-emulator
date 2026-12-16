@@ -34,6 +34,11 @@ const bridgeWasmPath = firstExisting([
   process.env.ESP32SIM_BRIDGE_WASM,
   `${SIM}/wt-esp32-eng/wasm/esp32sim-bridge.wasm`,
   `${SIM}/wt-mcp-eng/wasm/esp32sim-bridge.wasm`,
+  // Vendored superset bridge (repo esp32sim/, sha256 857960dc…;
+  // FEATURES.md pinned pair) + sperte tree, for checkouts where the
+  // wt-* worktrees are absent. Both probed with forwarding=1.
+  path.join(here, '../../esp32sim/esp32sim-bridge.wasm'),
+  `${SIM}/sperte/esp32sim/wasm/esp32sim-bridge.wasm`,
 ]);
 const bleElfPath = firstExisting([
   process.env.BLE_APP_ELF,
@@ -412,6 +417,85 @@ test('session: ArduinoBLE central scan finds the declared virtual device (guest-
     assert.ok(
       serial.join('').includes('BLE-FOUND name=R4Virtual addr=c1:22:11:ee:ff:33'),
       'sketch printed the virtual device name and address from the synthesized report',
+    );
+  } finally {
+    await s.close();
+  }
+});
+
+// BLE guest-central tier (same responder, BLE-ARTIFACT.md §7.6): the
+// guest scans, finds the declared virtual device, LE Create
+// Connections to it (Command Status + LE Connection Complete), and
+// the responder then acts as ATT SERVER for that device (MTU ->
+// Read By Group 180F -> Read By Type 2A19 -> Find Information ->
+// Read 84 -> Write 87 -> Read back 87). Fixtures: BLE_FW_* (above)
+// + $R4BLECENTRAL_BIN (default the r4blecentral build in /tmp,
+// see BLE-ARTIFACT.md §7.6 for the sketch source).
+const r4blecentralBinPath = firstExisting([
+  process.env.R4BLECENTRAL_BIN,
+  '/tmp/opencode/r4blecentral/build/r4blecentral.ino.bin',
+]);
+const haveCentral = haveFwSession && r4blecentralBinPath;
+const centralSkip = !haveCentral && `fixtures missing for BLE guest-central cell (fw=${haveFwSession} r4blecentralBin=${r4blecentralBinPath}); set BLE_FW_ELF/BLE_FW_FLASH/BLE_FW_ROM + UNO_R4_MINIMA_WASM + R4BLECENTRAL_BIN`;
+
+test('session: ArduinoBLE central connects out to the virtual device and ATT read/write-readback (guest-UART bridge)', { skip: centralSkip, timeout: 180000 }, async () => {
+  const { UnoR4BoardSession } = await import('../js/index.js');
+  const elf = fs.readFileSync(bleFwElfPath);
+  const flash = fs.readFileSync(bleFwFlashPath);
+  const rom = fs.readFileSync(bleFwRomPath);
+  const serial = [];
+  const logs = [];
+  const s = new UnoR4BoardSession({
+    variant: 'wifi',
+    firmware: fs.readFileSync(r4blecentralBinPath),
+    wasmUrl: new URL(`file://${raWasmPath}`).href,
+    glueUrl: new URL(`file://${raGluePath}`).href,
+    s3Wasm: bridgeWasmPath,
+    s3Firmware: [{ kind: 0, data: rom }, { kind: 5, data: flash }],
+    s3BleElf: elf,
+    bleForward: 1,
+    s3GuestUart: true,
+    enumerateUsb: false,
+    speed: 4,
+    onSerial: (t) => serial.push(t),
+    onLog: (t) => { logs.push(t); console.log('[log]', t); },
+  });
+  try {
+    await s.ready;
+    assert.equal(s.s3Ble.guestUart, true, 'guest-UART bridge active');
+    assert.equal(s.s3Ble.bleForwarding, 1, 'VHCI forwarding installed on coprocessor guest');
+    const t0 = Date.now();
+    let verdict = 'TIMEOUT';
+    while (Date.now() - t0 < 120000) {
+      const all = serial.join('');
+      if (all.includes('BLE-CENTRAL-WRITE-READBACK=87')) { verdict = 'CENTRAL+ATT'; break; }
+      if (/BLE-(BEGIN|CONNECT|DISCOVER|READ|WRITE|READBACK)-FAIL|BLE-(SERVICE|CHAR)-MISSING/.test(all)) { verdict = 'FAIL-MARKER'; break; }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    console.log('guest-uart BLE guest-central verdict:', verdict);
+    console.log('serial:\n' + serial.join(''));
+    console.log('ble-link logs:\n' + logs.filter((l) => l.includes('ble-link')).join('\n'));
+    assert.equal(verdict, 'CENTRAL+ATT', 'central sketch connected out, discovered 180F/2A19, read and wrote the virtual characteristic');
+    const all = serial.join('');
+    assert.ok(all.includes('BLE-CENTRAL-CONNECTED'), 'sketch printed the connect-out success');
+    // Guest-side serial evidence: initial value 84 (0x54), then the
+    // written 87 (0x57) read back from the responder's ATT server.
+    assert.ok(all.includes('BLE-CENTRAL-READ=84'), 'sketch read Battery Level = 84 from the virtual device');
+    assert.ok(all.includes('BLE-CENTRAL-WRITE-READBACK=87'), 'sketch wrote 87 and read it back');
+    // Page-side ATT-server evidence: guest MTU request 242
+    // (LE Read Buffer Size 251 - 9) negotiated to the server's 128;
+    // read/write of value handle 12 traversed ACL both ways.
+    assert.ok(
+      logs.some((l) => l.includes('ble-link att-server mtu request guest=242 negotiated=128')),
+      'ATT server: Exchange MTU guest=242 negotiated=128',
+    );
+    assert.ok(
+      logs.some((l) => l.includes('ble-link att-server read handle=12 value=54')),
+      'ATT server: Read handle 12 returned 84 (0x54)',
+    );
+    assert.ok(
+      logs.some((l) => l.includes('ble-link att-server write handle=12 value=57')),
+      'ATT server: Write Request handle 12 stored 87 (0x57)',
     );
   } finally {
     await s.close();

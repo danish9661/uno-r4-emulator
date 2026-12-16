@@ -2,8 +2,8 @@
 
 Status: **wiring landed; real coprocessor firmware obtained,
 built, and proven (§5, §7): guest-UART ArduinoBLE advertise,
-peripheral connection + ATT, and central scan all pass in-session
-(`npm/test/ble.test.mjs`); guest-central ATT remains unmodelled.** `s3BleElf`/`bleForward` session options install
+peripheral connection + ATT, central scan, and guest-central
+ATT all pass in-session (`npm/test/ble.test.mjs`).** `s3BleElf`/`bleForward` session options install
 real HCI forwarding in the S3 worker when handed a suitable
 application ELF (proven with the esp32sim `s3-ble-server`
 fixture, `npm/test/ble.test.mjs`). The Arduino UNO R4 WiFi S3
@@ -16,7 +16,7 @@ and execute `+HCI*` passthrough in esp32sim (§5.4), while an
 because RA↔guest UART1 bridging was not wired (§5.5; since
 closed by the guest-UART tier). The §7 connection/scan tier is now
 proven end to end (peripheral accept + ATT read, central scan),
-guest-central ATT remaining unmodelled. FEATURES.md BLE rows
+guest-central ATT proven in §7.6. FEATURES.md BLE rows
 updated accordingly.
 
 Reproduce the evidence: `node npm/scripts/ble-probe.mjs scan|probe …`
@@ -478,8 +478,8 @@ modem requests). WiFi data-plane commands would then execute
 in guest code against esp32sim's own WiFi/NAT model instead
 of the host gateway — a separate validation. Until that
 opt-in path exists, in-session BLE stays modem.js-only and
-`ArduinoBLE` sketches fail at `begin()` as above. FEATURES.md
-BLE row therefore stays ⏳.
+`ArduinoBLE` sketches fail at `begin()` as above. (That opt-in
+path has since landed — §7.)
 
 ## 7. Connection + scan tier (2026-12-13, BLE-CONNECTIONS)
 
@@ -569,10 +569,11 @@ here and was not used.
 - **Guest-central connect:** `LE Create Connection` (0x200D) to
   the declared virtual address ⇒ Command Status + LE Connection
   Complete (role 0); other addresses ⇒ Command Status `0x12`.
-  The guest-central ATT server side is **not** modelled (guest
-  ACL is logged; stage marker prevents the peripheral ATT
-  client from answering a central's requests with client
-  traffic).
+  The guest-central ATT server side was added 2026-12-13
+  (§7.6): CID-4 ACL is routed by `linkRole` — `'central'`
+  answers from the virtual-device ATT server, `'peripheral'`
+  drives the scripted ATT client above — so the two roles
+  never answer each other.
 - `Disconnect` (0x0406) ⇒ Command Status + Disconnection
   Complete; `Host Number Of Completed Packets` (0x0C35) ⇒ no
   event (real controllers send none); HCI Reset clears link
@@ -692,12 +693,170 @@ void loop() {
 }
 ```
 
-### 7.5 Limits / residuals (exact)
+### 7.6 Guest-central ATT tier (2026-12-13, BLE-CENTRAL-ATT)
 
-- **Guest-central ATT not modelled:** a sketch that connects
-  out to `R4Virtual` gets the synthesized connection-complete
-  event, then its discovery/ATT requests are dropped (logged
-  under `R4_GUESTUART_DEBUG` only). No cell proves connect-out.
+Question: can a compiled ArduinoBLE **central** sketch connect
+out to `R4Virtual` and read a characteristic? Answer: **yes,
+proven**, with the responder acting as ATT server for the
+virtual device. The probe first found the real blocker was
+earlier than ATT:
+
+- **Pre-fix probe** (central sketch below, current responder,
+  `R4_GUESTUART_DEBUG=1`): scan found `R4Virtual`, then
+  `BLE-CONNECTING` → `BLE-CONNECT-FAIL`. Raw LE Create
+  Connection from the guest:
+  `01 0d 20 19 60 00 30 00 00 01 33 ff ee 11 22 c1 00 06 00
+  0c 00 00 00 c8 00 04 00 06 00` — peer addr type at byte 9
+  (`01`), peer address at bytes 10..15 (`33 ff ee 11 22 c1`).
+  The responder read type/address at 11 / 12..18 (off by two),
+  never matched the virtual address, and replied Command
+  Status `04 0f 04 12 01 0d 20` (status 0x12). ArduinoBLE's
+  `sendCommand` accepted the status as command completion,
+  `ATT.connect` returned false, and **no ACL was ever sent** —
+  so the former "ACL dropped" description (old §7.5) never actually
+  occurred for a real guest packet; connect-out died at the
+  HCI command. Fix: type at `cmd[9]`, address `cmd[10..16]`.
+  The reply shape was already right and is unchanged: Command
+  Status (0x0F, status 0) + LE Connection Complete (0x3E/01,
+  role 0) — `sendCommand` completes on the status event and
+  `ATT.connect` then polls for the connection-complete.
+
+Post-fix probe sequence (raw guest ACL, handle 1, CID 4;
+`02 01 00 <l2capLen> <cid=0400> <ATT…>`):
+
+```
+02 f2 00                                     Exchange MTU Req, guest MTU 242 (= 251-9)
+10 01 00 ff ff 00 28  /  10 0e 00 ff ff 00 28  Read By Group 2800: 1..FFFF, then 14..FFFF
+08 0a 00 0d 00 03 28  /  08 0d 00 0d 00 03 28  Read By Type 2803: 10..13, then 13..13
+04 0d 00 0d 00       /  04 0e 00 0d 00          Find Information: 13..13, then 14..13
+0a 0c 00                                     Read Request handle 12
+12 0c 00 57                                  Write Request handle 12 = 87
+0a 0c 00                                     Read Request handle 12 (readback)
+```
+
+Each discovery loop terminates on the responder's Error
+Response for the first request past the last handle
+(`ATTR_NOT_FOUND` 0x0A with the request opcode/handle) — the
+guest client's loops exit on any non-response opcode. All
+ATT PDUs arrived as single ACL packets (PB=2); the existing
+L2CAP reassembly in `guestAclPacket` handles fragments if
+the negotiated MTU ever requires them. No L2CAP signalling
+(CID 5), security-manager, connection-parameter-update, or
+extended-scan (0x201x/0x204x) traffic appeared: the Cordio/
+ArduinoBLE central path is legacy scan + ATT only. Host
+Number Of Completed Packets (0x0C35 command, or an H4 event
+0x13 if ever sent) needs no reply and gets none.
+
+Implementation (`s3-worker.js`, `guestCentralAtt`): on
+`linkRole='central'` (set by the fixed LE Create Connection
+match; peripheral-accept sets `'peripheral'`), CID-4 ACL is
+routed to an ATT server over the VBATT table — handles mirror
+the peripheral-scripted device (service 180F 10..13, char
+decl 11, value 12, CCCD 13) so both roles see one device.
+Response shapes mirror ArduinoBLE's own ATT server (its
+client parses them): Read-By-Group items 6 B
+`[startH][endH][uuid16]`; Read-By-Type char items 7 B
+`[declH][props][valueH][uuid16]`; Find-Information format 1.
+Exchange MTU answers `min(guest, 128)` (guest peer MTU then
+128; its request MTU is 242). Read handle 12 returns the
+stored byte (initial 84); Write Request/Command to 12 stores
+(new writes read back); CCCD (13) writes are stored+logged,
+no notification is emitted (the proof sketch does not
+subscribe — a notification needs a server-side change to
+report); declarations read back their decl bytes; unknown
+handles get Error 0x0A (handle 0: 0x01), writes to decl
+handles 0x03, other bad writes 0x01, unsupported opcodes
+0x06, truncated PDUs 0x04. Value props are Read|Write|Notify
+(0x1A) vs the peripheral sketch's Read|Notify (0x12) — the
+added Write bit is what makes the write+readback leg
+exercisable; layout/UUIDs/initial value are identical.
+Pairing/encryption and extended adv/scan remain unmodelled
+(not exercised by this path, see §7.7).
+
+Evidence (committed cell `R4BLECENTRAL_BIN`, bin sha256
+`20e11126…d5b3`, sketch below):
+
+```
+s3: ble-link connected handle=0x0001 role=central peer=c1:22:11:ee:ff:33 (guest-central ATT server active)
+s3: ble-link att-server mtu request guest=242 negotiated=128
+s3: ble-link att-server read-by-group start=1 end=65535 type=0x2800 -> service 180F range 10..13
+s3: ble-link att-server error req=0x10 handle=0xe code=0xa
+s3: ble-link att-server read-by-type start=10 end=13 type=2803 -> char 2A19 decl=11 valueHandle=12 props=0x1a
+s3: ble-link att-server error req=0x8 handle=0xd code=0xa
+s3: ble-link att-server find-info start=13 end=13 -> handles 13..13
+s3: ble-link att-server error req=0x4 handle=0xe code=0xa
+s3: ble-link att-server read handle=12 value=54
+s3: ble-link att-server write handle=12 value=57
+s3: ble-link att-server read handle=12 value=57
+BLE-CENTRAL-START
+BLE-FOUND name=R4Virtual addr=c1:22:11:ee:ff:33
+BLE-CONNECTING
+BLE-CENTRAL-CONNECTED
+BLE-DISCOVERED
+BLE-SERVICE-FOUND
+BLE-CENTRAL-READ=84
+BLE-CENTRAL-WROTE
+BLE-CENTRAL-WRITE-READBACK=87
+```
+
+`r4blecentral` (compiled `arduino:renesas_uno:unor4wifi`):
+
+```cpp
+#include <ArduinoBLE.h>
+void setup() {
+  Serial.begin(115200);
+  Serial.println("BLE-CENTRAL-START");
+  if (!BLE.begin()) { Serial.println("BLE-BEGIN-FAIL"); while (1) { delay(1000); } }
+  BLE.scan();
+}
+void loop() {
+  BLEDevice dev = BLE.available();
+  if (dev && dev.localName() == "R4Virtual") {
+    Serial.print("BLE-FOUND name="); Serial.print(dev.localName());
+    Serial.print(" addr="); Serial.println(dev.address());
+    BLE.stopScan();
+    BLEDevice peripheral = dev;
+    Serial.println("BLE-CONNECTING");
+    if (!peripheral.connect()) { Serial.println("BLE-CONNECT-FAIL"); while (1) { delay(1000); } }
+    Serial.println("BLE-CENTRAL-CONNECTED");
+    if (!peripheral.discoverService("180F")) { Serial.println("BLE-DISCOVER-FAIL"); while (1) { delay(1000); } }
+    Serial.println("BLE-DISCOVERED");
+    BLEService service = peripheral.service("180F");
+    if (!service) { Serial.println("BLE-SERVICE-MISSING"); while (1) { delay(1000); } }
+    Serial.println("BLE-SERVICE-FOUND");
+    BLECharacteristic chr = service.characteristic("2A19");
+    if (!chr) { Serial.println("BLE-CHAR-MISSING"); while (1) { delay(1000); } }
+    uint8_t value = 0;
+    if (!chr.canRead() || chr.readValue(value) != 1) { Serial.println("BLE-READ-FAIL"); while (1) { delay(1000); } }
+    Serial.print("BLE-CENTRAL-READ="); Serial.println(value);
+    if (!chr.canWrite() || !chr.writeValue((uint8_t)87)) { Serial.println("BLE-WRITE-FAIL"); while (1) { delay(1000); } }
+    Serial.println("BLE-CENTRAL-WROTE");
+    uint8_t back = 0;
+    if (chr.readValue(back) != 1) { Serial.println("BLE-READBACK-FAIL"); while (1) { delay(1000); } }
+    Serial.print("BLE-CENTRAL-WRITE-READBACK="); Serial.println(back);
+    while (1) { delay(1000); }
+  }
+  delay(10);
+}
+```
+
+Fixture recreation note (2026-12-13): `/tmp` had been wiped
+(host reboot), so artifacts were rebuilt: release 0.6.1 zip
+sha256 verified, §5.4 source rebuild reproduced the patched
+ELF **byte-identical** (`ad24b603…d4c0`); patched flash is
+the §7 splice (built app bin `0acc575b…d8d2` written over the
+release `S3-ALL.bin` at 0x50000, sha256 `62786525…f9e1`).
+The advertise/conn/scan sketch bins rebuilt byte-identical
+(`c8b81146…e760`, `04fa8a9c…be0fc`, `cba36b71…67`).
+
+### 7.7 Limits / residuals (exact)
+
+- **Guest-central ATT proven (§7.6):** connect-out + discovery
+  + read + write/readback against the virtual device. Still
+  not modelled on this role: pairing/encryption, extended
+  adv/scan, CCCD notification delivery (CCCD writes stored,
+  nothing notified — no sketch here subscribes), and any
+  service/characteristic other than 180F/2A19.
 - One declared virtual device; adv/scan reports are one-shot
   on enable (no periodic re-reporting, no duplicate-filter or
   extended-advertising (0x204x) handling — the probed Cordio

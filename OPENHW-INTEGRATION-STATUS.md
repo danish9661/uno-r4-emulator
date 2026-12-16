@@ -59,11 +59,11 @@ State at halt (2026-12-13). All work local; main session merges. Nothing pushed.
 1. RAM gate: `free -m` avail ≥3 GB (≥4 GB preferred for browser cells); log value per spawn. Check `uptime` load.
 2. Browser cells: compile fixtures (`arduino-cli compile` minima/wifi/tls sketches → `/tmp/uno-r4-e2e/{minima,wifi,tls}`), `npm run build` in wt-unor4 if sources changed, `vite preview --port 5225` inside the run, CORS server :18765 for WiFi/TLS cells, `PW_BASE_URL=http://localhost:5225 npx playwright test tests/e2e/uno-r4.spec.js --workers=1`. Kill vite + servers after (PID via `ss`). RSS guard (`38bfaa9d`) aborts cells >1 GiB.
 3. In-browser pace (only load <2.5): `/tmp/opencode/pace.mjs` pattern — millis-stamp sketch, 60 s windows at 1× (and 2× via UI speed control hunt).
-4. Backend proof on shared :5000: restart backend from wt-unor4-be (needs `SESSION_SECRET` env; degraded DB mode OK) or merge `1a86fbb` first; compiler image must carry `arduino:renesas_uno` 1.6.0 (`arduino-cli core install arduino:renesas_uno` if missing — pinpointed blocker if absent).
+4. Backend proof on shared :5000: **PASS closed 2026-12-13** — the running instance (openhw-studio-backend `md` @ `1a86fbb`, byte-identical registry to wt-unor4-be) compiled minima (39,132 B) + unor4wifi (61,968 B) via async jobs, FE `hex+elf` payload also 200; host `arduino-cli` has renesas_uno 1.6.0. Remaining: prod compiler-worker image — `Dockerfile.compiler` lacked the renesas core (uncommitted fix in wt-unor4-be: install + prewarm; rebuild/redeploy worker, then re-run both compiles).
 5. BLE: artifacts via `npm/scripts/fetch-s3-firmware.sh` (patched ELF + kind5 flash into `/tmp/opencode/ble-fw-artifacts/`); set `BLE_FW_ELF`/`BLE_FW_FLASH`/`BLE_FW_ROM`/`R4BLE_BIN` for the fixture-gated cells.
 6. Checkpoint-commit per item on the same branches; main merges.
 
 ## Blockers
 
-- **BLE residual tiers (not blockers for advertise/connect/scan):** guest-central ATT flows drop after the synthesized connection-complete; no pairing/encryption; one-shot legacy advertising reports only (no extended adv/scan); the esp32sim built-in peer is orphaned in forwarding modes 1–2 on the Dec-12 bridge (upstream-shaped, documented in `BLE-ARTIFACT.md` §7.5).
+- **BLE residual tiers (not blockers for advertise/connect/scan/central-ATT):** no pairing/encryption; one-shot legacy advertising reports only (no extended adv/scan); CCCD notification delivery coded but unexercised; guest-central ATT proven for the modelled 180F/2A19 device only (connect-out to arbitrary services unmodelled); the esp32sim built-in peer is orphaned in forwarding modes 1–2 (upstream-shaped, documented in `BLE-ARTIFACT.md` §7.6–§7.7).
 - No other blockers. CAN FD is closed N/A-by-silicon (evidence above).

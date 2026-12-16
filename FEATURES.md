@@ -4,11 +4,11 @@ Support matrix and architecture for `@danish9661/uno-r4-emulator`
 (RA4M1 engine + ESP32-S3 coprocessor integration). Every ✅ below is
 backed by a named Rust proof (`core/ra4m1-core/src/ra4m1.rs`, mirrored
 in the snapshot core) or a JS test in `npm/test/`; anything without a
-proof is marked ⏳ or —.
+proof is marked <span style="color:red">✗</span> or N/A.
 
 ## Support matrix
 
-✅ works · ⏳ on the silicon, not modelled yet · — not on this board
+✅ works · <span style="color:red">✗</span> on the silicon, not (fully) emulated · N/A not present on this board/chip
 
 | | UNO R4 Minima | UNO R4 WiFi |
 |---|:---:|:---:|
@@ -25,12 +25,12 @@ proof is marked ⏳ or —.
 | **Buses and storage** | | |
 | SCI UART (Serial1 + all channels) | ✅ | ✅ |
 | SoftwareSerial (bit-banged, GPT+DMAC+ELC soft wire) | ✅ | ✅ |
-| USB-CDC Serial (virtual-host enumeration) | ✅ | — |
+| USB-CDC Serial (virtual-host enumeration) | ✅ | N/A |
 | SCI simple-SPI | ✅ | ✅ |
 | SPI (RSPI master/slave, SD-card model) | ✅ | ✅ |
 | I2C (RIIC master/slave + virtual EEPROM) | ✅ | ✅ |
 | CAN 2.0B (mailbox, RX/TX FIFO, errors) | ✅ | ✅ |
-| CAN FD | — | — |
+| CAN FD | N/A | N/A |
 | Data-flash + EEPROM persistence | ✅ | ✅ |
 | RTC (calendar + alarm) | ✅ | ✅ |
 | Watchdog (WDT/IWDT) | ✅ | ✅ |
@@ -38,16 +38,18 @@ proof is marked ⏳ or —.
 | Touch (CTSU) | ✅ | ✅ |
 | OPAMP / analog comparator | ✅ | ✅ |
 | SSI/I2S audio FIFO (bare-metal) | ✅ | ✅ |
-| USB HID / MSC (virtual device) | ✅ | — |
+| USB HID / MSC (virtual device) | ✅ | N/A |
 | **Wireless (ESP32-S3 coprocessor)** | | |
-| Wi-Fi scan / connect (WiFiS3 modem RPC) | — | ✅ |
-| TCP client over modem RPC (HTTP GET proven) | — | ✅ |
-| DNS lookup over modem RPC | — | ✅ |
-| UDP (WiFiUdp: begin/packet/parse/read) | — | ✅ |
-| TLS client (`WiFiSSLClient`) | — | ✅ |
-| Wi-Fi server (`WiFiServer`) | — | ✅ |
-| BLE (`ArduinoBLE` advertise / HCI passthrough) | — | ✅ |
-| BLE connection (peripheral accept + ATT) / central scan | — | ✅ |
+| Wi-Fi scan / connect (WiFiS3 modem RPC) | N/A | ✅ |
+| TCP client over modem RPC (HTTP GET proven) | N/A | ✅ |
+| DNS lookup over modem RPC | N/A | ✅ |
+| UDP (WiFiUdp: begin/packet/parse/read) | N/A | ✅ |
+| TLS client (`WiFiSSLClient`) | N/A | ✅ |
+| Wi-Fi server (`WiFiServer`) | N/A | ✅ |
+| BLE (`ArduinoBLE` advertise / HCI passthrough) | N/A | ✅ |
+| BLE connection (peripheral accept + ATT) / central scan | N/A | ✅ |
+| BLE guest-central ATT (connect-out GATT client) | N/A | ✅ |
+| BLE pairing / encryption / extended adv+scan | N/A | <span style="color:red">✗</span> |
 | **Display** | | |
 | LED matrix 12×8 (charlieplex GPIO decode) | ✅ | ✅ |
 | Qwiic (I2C, A4/A5 + D26/D27 pins) | ✅ | ✅ |
@@ -80,11 +82,15 @@ user sketches always target the RA4M1 only.
   routed to PORT via PFS (`ra4m1_analogwrite_ok`, `ra4m1_pwm_ok`,
   `ra4m1_tone_ok`); AGT down-counter drives `millis()`
   (`ra4m1_arduino_blink_toggles_led`). AGTs running are advanced at
-  the CPU's 64-instruction publishing points (like DMAC-linked
-  GPTs), so 1 ms underflow IRQs are delivered per period instead of
+  the CPU's publishing points (4096-instruction cadence, like
+  DMAC-linked GPTs), so 1 ms underflow IRQs are delivered per period instead of
   coalescing into one NVIC pending bit across a 480k-instruction
   pump chunk (which made guest `millis()`/`delay()` lag ~10× under
-  catch-up bursts; found and fixed 2026-12-13). CAN mailbox TX
+  catch-up bursts; found and fixed 2026-12-13). GPT timers get the
+  same exact-phase advance while running (compare/wrap IRQs
+  delivered per period instead of coalescing across coarse chunks;
+  periods below the 64-instruction cadence still coalesce, as on
+  the DMAC-listened path). CAN mailbox TX
   completion is likewise delivered promptly on register reads, so
   millis-based driver timeouts no longer expire before TX completes.
 - **ADC/DAC.** ADC14 single-scan with JS channel overrides
@@ -185,8 +191,15 @@ user sketches always target the RA4M1 only.
   emits LE Connection Complete (peripheral role) and a scripted ATT
   client reads Battery Level 2A19 from the guest peripheral; on
   scan enable it emits a legacy LE Advertising Report for one
-  declared virtual device (`R4Virtual`). Guest-central ATT (connect-
-  out GATT client/server) is not modelled. UART1 frames that split a
+  declared virtual device (`R4Virtual`). Guest-central tier: on
+  LE Create Connection to that device the responder emits Command
+  Status + LE Connection Complete (central role — the peer address
+  is at HCI param offset 10, probed) and acts as ATT server for
+  `R4Virtual` (same 180F/2A19 layout, value handle 12): a compiled
+  central sketch discovers the service/characteristic/descriptor,
+  reads 84, writes 87, and reads 87 back (ble.test guest-central
+  cell, `BLE-ARTIFACT.md` §7.6). Pairing/encryption and extended
+  adv/scan are not modelled. UART1 frames that split a
   multi-byte UTF-8 sequence are lossy (`hex` only on invalid UTF-8
   chunks) — see `BLE-ARTIFACT.md` §7.
 
@@ -301,11 +314,15 @@ user sketches always target the RA4M1 only.
   end — responder-synthesized LE Connection Complete + scripted ATT
   client (MTU, 180F/2A19 discovery, read = 84) with guest serial
   `BLE-CONNECTED addr=02:53:49:00:00:02`; central scan likewise
-  (`BLE-FOUND name=R4Virtual addr=c1:22:11:ee:ff:33`) — ble.test
-  cells, `BLE-ARTIFACT.md` §7. Not modelled: guest-central ATT
-  (connect-out GATT flows time out; the connect-complete event is
-  synthesized for the declared virtual device only), extended
-  advertising/scan, pairing/encryption, CCCD notification proof.
+  (`BLE-FOUND name=R4Virtual addr=c1:22:11:ee:ff:33`); and
+  guest-central ATT proven end to end — a central sketch connects
+  out to `R4Virtual` (Command Status + LE Connection Complete),
+  discovers 180F/2A19 + CCCD via the responder's ATT server, reads
+  84, writes 87, reads 87 back (`BLE-CENTRAL-READ=84`,
+  `BLE-CENTRAL-WRITE-READBACK=87`) — ble.test cells,
+  `BLE-ARTIFACT.md` §7.6. Not modelled: extended
+  advertising/scan, pairing/encryption, CCCD notification proof
+  (CCCD writes are stored; no sketch subscribes).
   The esp32sim built-in peer session is unreachable in HCI
   forwarding modes 1/2 (orphaned link queues, probed §7), so the
   responder owns radio events itself.
@@ -392,10 +409,16 @@ is vendored here.
   compile (39,132 B / 61,896 B).
 - Backend compile proof: PASS on the wt-unor4-be backend (:5007
   compiled `arduino:renesas_uno:minima` 39,132 B + `:unor4wifi`
-  61,952 B, HTTP 200 — see `OPENHW-INTEGRATION-STATUS.md`); proof
-  through the shared :5000 instance remains a merge/resume verify
-  (compiler image must install arduino:renesas_uno 1.6.0; local
-  arduino-cli compiles of minima blink + WiFiS3 sketch pass).
+  61,952 B, HTTP 200 — see `OPENHW-INTEGRATION-STATUS.md`), and
+  **PASS through the shared :5000 instance** (2026-12-13: async
+  compile jobs for both FQBNs done, minima 39,132 B / wifi 61,968 B,
+  SP `0x20007f00` + Thumb reset in-app, `bin+elf` artifacts; the
+  FE's current `hex+elf` payload also works — renesas core emits
+  `.hex` at the same vectors). The shared instance already carries
+  the registry commit and a local `arduino-cli` with renesas_uno
+  1.6.0. Remaining prod-image gap: `Dockerfile.compiler` did not
+  install the renesas core (fix drafted uncommitted in wt-unor4-be:
+  install `arduino:renesas_uno@1.6.0` + prewarm both boards).
 - Speed gate: **PASSED in a quiet window (load 1.46): 1× −0.008 %,
   2× +0.118 % over 60 s windows** (earlier under-load runs, incl.
   2× best +5.09 % at load 4–8 with ~95 MIPS raw throughput, are

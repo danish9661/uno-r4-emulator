@@ -103,9 +103,15 @@ const guHexHead = (b, n = 24) => [...b.subarray(0, n)].map((x) => x.toString(16)
 //     180F) -> Read By Type (characteristic declarations, find
 //     2A19) -> Read. Each step is logged as a `ble-link ...` line.
 //   - LE Create Connection to the declared virtual device address ->
-//     Command Status + LE Connection Complete (central role). The
-//     guest-central ATT server side is NOT modelled: ACL from a
-//     guest central is logged and dropped, by design, not faked.
+//     Command Status + LE Connection Complete (central role), then
+//     the responder acts as the ATT SERVER for that virtual device
+//     over CID 4 (see guestCentralAtt below): Exchange MTU -> Read
+//     By Group Type (180F) -> Read By Type (2A19 declarations) ->
+//     Find Information (descriptors) -> Read / Write (stored value)
+//     against a one-service attribute table mirroring the
+//     peripheral-scripted device (service 10..13, value handle 12,
+//     initial value 84). Each step logs a `ble-link att-server ...`
+//     line.
 //   - Disconnect -> Command Status + Disconnection Complete.
 //   - Host Number Of Completed Packets (0x0C35) -> no event, as on a
 //     real controller (it has no completion event).
@@ -128,15 +134,37 @@ const BLE_VIRTUAL_ADV = (() => {
 const BLE_PEER_ADDR = [2, 0, 0, 0x49, 0x53, 2];
 const BLE_PEER_ADDR_TYPE = 0;
 const BLE_HANDLE = 1;
+// Virtual-device (guest-central peer) ATT server table. Handle
+// layout mirrors the peripheral-scripted guest device probed in
+// §7 (service range 10..13, characteristic declaration 11, value
+// handle 12, CCCD 13) so both roles expose the same device.
+// Properties add Write (0x08) to the peripheral's Read|Notify
+// (0x12): the virtual battery value is writable so a central
+// write+readback can be proven; handle/UUID layout is unchanged.
+const VBATT_SVC_START = 10, VBATT_SVC_END = 13;
+const VBATT_CHAR_DECL = 11, VBATT_VALUE_HANDLE = 12, VBATT_CCCD_HANDLE = 13;
+const VBATT_PROPS = 0x1A; // Read | Write | Notify
+const VBATT_MTU = 128; // server MTU precedent (peripheral script)
 const bleLink = {
   emu: 0, scanning: false, scanActive: false, connected: false,
   attStage: 0, svcStart: 0, svcEnd: 0, charValueHandle: 0,
   aclBuf: null,
+  // 'peripheral': guest is GATT server, page scripted ATT client.
+  // 'central': guest is GATT client, page is ATT server (below).
+  linkRole: null, attMtu: 23,
+  battValue: new Uint8Array([84]), cccdValue: new Uint8Array([0, 0]),
 };
+function resetVirtualAtt() {
+  bleLink.attMtu = 23;
+  bleLink.battValue = new Uint8Array([84]);
+  bleLink.cccdValue = new Uint8Array([0, 0]);
+}
 function bleLinkReset() {
   bleLink.scanning = false; bleLink.scanActive = false; bleLink.connected = false;
   bleLink.attStage = 0; bleLink.svcStart = 0; bleLink.svcEnd = 0; bleLink.charValueHandle = 0;
   bleLink.aclBuf = null;
+  bleLink.linkRole = null;
+  resetVirtualAtt();
 }
 const bleW16 = (b, o) => b[o] | (b[o + 1] << 8);
 function hciEvent(code, params) {
@@ -261,6 +289,148 @@ function attAdvance(att) {
     bleLog(`ble-link att notification handle=${bleW16(att, 1)} value=${hx(att.slice(3))}`);
   }
 }
+// ATT server for the declared virtual device (guest-central role):
+// the guest is the GATT client, so its ACL ATT requests are answered
+// here against the VBATT_* table above. Response shapes mirror the
+// shapes ArduinoBLE's own ATT server emits (its client parses them):
+// Read-By-Group items are 6 bytes [startH][endH][uuid16] (not the
+// spec's 4-byte [endH][uuid]); discovery ends when the next request
+// past the last handle gets an Error Response (ATTR_NOT_FOUND
+// 0x0A), which is how the guest client's loops terminate. Unknown
+// handles: Read -> 0x0A (0x01 for handle 0), Write to a declaration
+// -> 0x03 WRITE_NOT_PERM, Write elsewhere -> 0x01 INVALID_HANDLE.
+// CCCD writes are stored+logged; no notification is emitted (the
+// proof sketch does not subscribe, and a notification needs a
+// server-side value change to report). Write Request/Command to
+// the value handle store the bytes, so a later Read returns them.
+function guestCentralAtt(att) {
+  if (!att.length) return;
+  const op = att[0];
+  const hx = (b) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  const attError = (reqOp, handle, code) => {
+    pushGuestHci(guestAcl(4, [0x01, reqOp, handle & 0xFF, (handle >> 8) & 0xFF, code]));
+    bleLog(`ble-link att-server error req=0x${reqOp.toString(16)} handle=0x${handle.toString(16)} code=0x${code.toString(16)}`);
+  };
+  const h16 = (o) => (att.length > o + 1 ? bleW16(att, o) : 0);
+  // Attribute value bytes for Read/Read-Blob, or null if unknown.
+  const valueOf = (handle) => {
+    if (handle === VBATT_SVC_START) return new Uint8Array([0x0F, 0x18]);
+    if (handle === VBATT_CHAR_DECL) return new Uint8Array([VBATT_PROPS, VBATT_VALUE_HANDLE & 0xFF, VBATT_VALUE_HANDLE >> 8, 0x19, 0x2A]);
+    if (handle === VBATT_VALUE_HANDLE) return bleLink.battValue;
+    if (handle === VBATT_CCCD_HANDLE) return bleLink.cccdValue;
+    return null;
+  };
+  switch (op) {
+    case 0x02: { // Exchange MTU Request
+      const guestMtu = h16(1);
+      const negotiated = Math.max(23, Math.min(guestMtu || 23, VBATT_MTU));
+      bleLink.attMtu = negotiated;
+      pushGuestHci(guestAcl(4, [0x03, negotiated & 0xFF, (negotiated >> 8) & 0xFF]));
+      bleLog(`ble-link att-server mtu request guest=${guestMtu} negotiated=${negotiated}`);
+      return;
+    }
+    case 0x10: { // Read By Group Type Request (primary services)
+      const start = h16(1), end = h16(3), type = h16(5);
+      if (att.length < 7) { attError(op, start, 0x04); return; }
+      if (type !== 0x2800 && type !== 0x2801) { attError(op, start, 0x10); return; }
+      if (start <= VBATT_SVC_START && end >= VBATT_SVC_START) {
+        pushGuestHci(guestAcl(4, [0x11, 6, VBATT_SVC_START, 0, VBATT_SVC_END, 0, 0x0F, 0x18]));
+        bleLog(`ble-link att-server read-by-group start=${start} end=${end} type=0x${type.toString(16)} -> service 180F range ${VBATT_SVC_START}..${VBATT_SVC_END}`);
+      } else attError(op, start, 0x0A);
+      return;
+    }
+    case 0x08: { // Read By Type Request
+      const start = h16(1), end = h16(3), type = h16(5);
+      if (att.length < 7) { attError(op, start, 0x04); return; }
+      if (type === 0x2803 && start <= VBATT_CHAR_DECL && end >= VBATT_CHAR_DECL) {
+        pushGuestHci(guestAcl(4, [0x09, 7, VBATT_CHAR_DECL, 0, VBATT_PROPS, VBATT_VALUE_HANDLE, 0, 0x19, 0x2A]));
+        bleLog(`ble-link att-server read-by-type start=${start} end=${end} type=2803 -> char 2A19 decl=${VBATT_CHAR_DECL} valueHandle=${VBATT_VALUE_HANDLE} props=0x${VBATT_PROPS.toString(16)}`);
+      } else if (type === 0x2A19 && start <= VBATT_VALUE_HANDLE && end >= VBATT_VALUE_HANDLE) {
+        // By-UUID read, shape of ArduinoBLE's server: [handle][value].
+        pushGuestHci(guestAcl(4, [0x09, 2 + bleLink.battValue.length, VBATT_VALUE_HANDLE, 0, ...bleLink.battValue]));
+        bleLog(`ble-link att-server read-by-type-uuid start=${start} end=${end} -> handle=${VBATT_VALUE_HANDLE} value=${hx(bleLink.battValue)}`);
+      } else if (type === 0x2902 && start <= VBATT_CCCD_HANDLE && end >= VBATT_CCCD_HANDLE) {
+        pushGuestHci(guestAcl(4, [0x09, 2 + bleLink.cccdValue.length, VBATT_CCCD_HANDLE, 0, ...bleLink.cccdValue]));
+        bleLog(`ble-link att-server read-by-type-uuid start=${start} end=${end} -> handle=${VBATT_CCCD_HANDLE} value=${hx(bleLink.cccdValue)}`);
+      } else attError(op, start, 0x0A);
+      return;
+    }
+    case 0x06: { // Find By Type Request (service by UUID)
+      const start = h16(1), end = h16(3), type = h16(5);
+      const isBatt = att.length >= 9 && att[7] === 0x0F && att[8] === 0x18;
+      if (type === 0x2800 && isBatt && start <= VBATT_SVC_START && end >= VBATT_SVC_START) {
+        pushGuestHci(guestAcl(4, [0x07, VBATT_SVC_START, 0, VBATT_SVC_END, 0]));
+        bleLog(`ble-link att-server find-by-type start=${start} end=${end} -> service 180F range ${VBATT_SVC_START}..${VBATT_SVC_END}`);
+      } else attError(op, start, att.length < 9 ? 0x04 : 0x0A);
+      return;
+    }
+    case 0x04: { // Find Information Request (descriptors)
+      const start = h16(1), end = h16(3);
+      if (att.length < 5) { attError(op, start, 0x04); return; }
+      // uuid/type per handle, format 1 (16-bit): decls carry their
+      // ATT type, value/CCCD carry their UUID (guest server shape).
+      const info = { 10: [0x00, 0x28], 11: [0x03, 0x28], 12: [0x19, 0x2A], 13: [0x02, 0x29] };
+      const items = [];
+      for (let hnd = Math.max(start, VBATT_SVC_START); hnd <= Math.min(end, VBATT_SVC_END); hnd++) {
+        items.push(hnd & 0xFF, (hnd >> 8) & 0xFF, ...info[hnd]);
+      }
+      if (!items.length) { attError(op, start, 0x0A); return; }
+      pushGuestHci(guestAcl(4, [0x05, 0x01, ...items]));
+      bleLog(`ble-link att-server find-info start=${start} end=${end} -> handles ${Math.max(start, VBATT_SVC_START)}..${Math.min(end, VBATT_SVC_END)}`);
+      return;
+    }
+    case 0x0A: { // Read Request
+      const handle = h16(1);
+      if (att.length < 3) { attError(op, 0, 0x04); return; }
+      const value = valueOf(handle);
+      if (!value) { attError(op, handle, handle === 0 ? 0x01 : 0x0A); return; }
+      const body = value.slice(0, Math.max(0, bleLink.attMtu - 1));
+      pushGuestHci(guestAcl(4, [0x0B, ...body]));
+      bleLog(`ble-link att-server read handle=${handle} value=${hx(body)}`);
+      return;
+    }
+    case 0x0C: { // Read Blob Request
+      const handle = h16(1), offset = h16(3);
+      if (att.length < 5) { attError(op, handle, 0x04); return; }
+      const value = valueOf(handle);
+      if (!value) { attError(op, handle, handle === 0 ? 0x01 : 0x0A); return; }
+      if (offset >= value.length) { attError(op, handle, 0x07); return; }
+      const body = value.slice(offset);
+      pushGuestHci(guestAcl(4, [0x0D, ...body]));
+      bleLog(`ble-link att-server read-blob handle=${handle} offset=${offset} value=${hx(body)}`);
+      return;
+    }
+    case 0x12: case 0x52: { // Write Request / Write Command
+      const withResponse = op === 0x12;
+      const handle = h16(1);
+      if (att.length < 3) { if (withResponse) attError(op, 0, 0x04); return; }
+      const data = att.slice(3);
+      if (handle === VBATT_VALUE_HANDLE) {
+        bleLink.battValue = new Uint8Array(data);
+        bleLog(`ble-link att-server write handle=${handle} value=${hx(data)}${withResponse ? '' : ' (cmd, no response)'}`);
+        if (withResponse) pushGuestHci(guestAcl(4, [0x13]));
+      } else if (handle === VBATT_CCCD_HANDLE) {
+        if (data.length >= 2) bleLink.cccdValue = new Uint8Array(data.slice(0, 2));
+        const cccd = bleLink.cccdValue[0] | (bleLink.cccdValue[1] << 8);
+        bleLog(`ble-link att-server cccd write handle=${handle} value=${hx(bleLink.cccdValue)} cccd=0x${cccd.toString(16)} subscribed=${cccd !== 0}`);
+        if (withResponse) pushGuestHci(guestAcl(4, [0x13]));
+      } else if (withResponse) {
+        attError(op, handle, (handle === VBATT_SVC_START || handle === VBATT_CHAR_DECL) ? 0x03 : 0x01);
+      } else if (GUDBG) {
+        send({ type: 'log', text: `gu-hci acl write-cmd handle=${handle} dropped (no response)` });
+      }
+      return;
+    }
+    case 0x01: // Error Response from the guest client: log only
+      bleLog(`ble-link att-server guest error req=0x${(att[1] || 0).toString(16)} handle=0x${h16(2).toString(16)} code=0x${(att[4] || 0).toString(16)}`);
+      return;
+    case 0x1B: case 0x1D: case 0x1E: // notifications/indications/confirmations: not expected from a client
+      bleLog(`ble-link att-server unexpected op=0x${op.toString(16)} handle=${h16(1)} (ignored)`);
+      return;
+    default:
+      attError(op, 0, 0x06); // Request Not Supported
+  }
+}
 // ACL from the guest: reassemble L2CAP fragments (PB flags), then
 // drive the ATT client script on CID 4. Other CIDs are logged only.
 function guestAclPacket(pkt) {
@@ -277,8 +447,9 @@ function guestAclPacket(pkt) {
   bleLink.aclBuf = null;
   const cid = bleW16(buf, 2);
   const att = buf.slice(4, 4 + l2capPayloadLen);
-  if (cid === 4 && bleLink.connected && bleLink.attStage !== 5) attAdvance(att);
-  else if (GUDBG) send({ type: 'log', text: `gu-hci acl cid=0x${cid.toString(16)} ${att.length}B ${guHexHead(att)} (no ATT client role)` });
+  if (cid === 4 && bleLink.connected && bleLink.linkRole === 'central') guestCentralAtt(att);
+  else if (cid === 4 && bleLink.connected && bleLink.attStage !== 5) attAdvance(att);
+  else if (GUDBG) send({ type: 'log', text: `gu-hci acl cid=0x${cid.toString(16)} ${att.length}B ${guHexHead(att)} (no ATT role)` });
 }
 function hciCommandReplies(cmd) {
   if (cmd.length < 4 || cmd[0] !== 1) return null; // H4 command only
@@ -313,7 +484,8 @@ function hciCommandReplies(cmd) {
     case 0x200A: { // LE Set Advertising Enable: page-as-central accepts here
       const out = [hciCC(cmd, [])];
       if (params[0] === 1 && !bleLink.connected) {
-        bleLink.connected = true; bleLink.attStage = 0;
+        bleLink.connected = true; bleLink.attStage = 0; bleLink.linkRole = 'peripheral';
+        resetVirtualAtt();
         out.push(leConnectionComplete(1, BLE_PEER_ADDR_TYPE, BLE_PEER_ADDR));
         const addrText = [...BLE_PEER_ADDR].reverse().map((x) => x.toString(16).padStart(2, '0')).join(':');
         bleLog(`ble-link connected handle=0x0001 role=peripheral peer=${addrText}`);
@@ -322,12 +494,24 @@ function hciCommandReplies(cmd) {
       return out;
     }
     case 0x200D: { // LE Create Connection (guest central): virtual device only
-      const peerAddrType = cmd.length > 11 ? cmd[11] : 0;
-      const peerAddr = cmd.length >= 18 ? [...cmd.slice(12, 18)] : [];
+      // HCI LE Create Connection params (H4): opcode(3 incl. plen at
+      // cmd[3]), scan interval(2) + window(2) + initiator filter(1)
+      // at 4..8, peer addr type at cmd[9], peer addr at cmd[10..16].
+      // (First cut read type/addr at 11/12..18 — off by two against
+      // the real ArduinoBLE packet probed 2026-12-13, so every guest
+      // connect got Command Status 0x12 and never reached ATT.)
+      // Real controllers answer this command with Command Status
+      // (0x0F), then LE Connection Complete — ArduinoBLE's
+      // sendCommand accepts either CC or CS for its opcode, and
+      // ATT.connect then polls for the connection-complete event.
+      const peerAddrType = cmd.length > 9 ? cmd[9] : 0;
+      const peerAddr = cmd.length >= 16 ? [...cmd.slice(10, 16)] : [];
       const isVirtual = peerAddr.length === 6 && peerAddr.every((b, i) => b === BLE_VIRTUAL_ADDR[i]);
       if (isVirtual && !bleLink.connected) {
-        bleLink.connected = true; bleLink.attStage = 5; // guest-central: no ATT server role modelled
-        bleLog('ble-link connected handle=0x0001 role=central peer=C1:22:11:EE:FF:33 (guest-central ATT not modelled)');
+        bleLink.connected = true; bleLink.attStage = 0; bleLink.linkRole = 'central';
+        resetVirtualAtt();
+        const addrText = [...peerAddr].reverse().map((x) => x.toString(16).padStart(2, '0')).join(':');
+        bleLog(`ble-link connected handle=0x0001 role=central peer=${addrText} (guest-central ATT server active)`);
         return [hciCmdStatus(opcode, 0), leConnectionComplete(0, peerAddrType, peerAddr)];
       }
       return [hciCmdStatus(opcode, 0x12)];
@@ -336,7 +520,8 @@ function hciCommandReplies(cmd) {
       const handle = params.length >= 2 ? bleW16(params, 0) : 0;
       const reason = params.length >= 3 ? params[2] : 0x13;
       if (bleLink.connected && handle === BLE_HANDLE) {
-        bleLink.connected = false; bleLink.attStage = 0; bleLink.aclBuf = null;
+        bleLink.connected = false; bleLink.attStage = 0; bleLink.aclBuf = null; bleLink.linkRole = null;
+        resetVirtualAtt();
         bleLog(`ble-link disconnected handle=0x${handle.toString(16)}`);
         return [hciCmdStatus(opcode, 0), hciEvent(0x05, [0, handle & 0xFF, (handle >> 8) & 0xFF, reason])];
       }
@@ -359,6 +544,9 @@ function serviceGuestHci() {
       guestAclPacket(pkt);
       continue;
     }
+    // Non-command packets (e.g. an H4 Number Of Completed Packets
+    // event, type 0x04/0x13, if the stack ever sends one) get no
+    // reply: hciCommandReplies returns null for pkt[0] !== 1.
     const replies = hciCommandReplies(pkt);
     if (GUDBG) send({ type: 'log', text: `gu-hci ${pkt.length}B ${guHexHead(pkt)}${replies && replies.length ? ' -> CC/event' : ' (no reply)'} ` });
     if (replies) for (const reply of replies) pushGuestHci(reply);
