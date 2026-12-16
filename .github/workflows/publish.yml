@@ -130,12 +130,13 @@ jobs:
   publish-gpr:
     name: Publish to GitHub Packages
     needs: test
-    # GPR needs a linked repository before the first scoped publish or the
-    # registry answers 403 permission_denied: write_package. Skip it (never
-    # block npm + release) until the package page exists. Unlike the STM32
-    # workflow no rename step is needed: the package name is already scoped
+    # Enabled 2026-12-16 (was if:false per the STM32 template: a first
+    # scoped GPR publish can 403 permission_denied: write_package until
+    # the namespace is linked to this repo — package.json repository.url
+    # links it; if the first run 403s, publish once manually to create
+    # the package page, then re-run). Unlike the STM32 workflow no rename
+    # step is needed: the package name is already scoped
     # (@danish9661/uno-r4-emulator).
-    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
