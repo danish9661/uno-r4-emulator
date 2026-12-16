@@ -175,15 +175,21 @@ export class UnoR4BoardSession {
         // Bundled fork bridge build (esp32sim/ at repo root, see its
         // README): the default when the host supplies nothing — no
         // download at runtime. An explicit opts.s3Wasm always wins.
-        try {
-          const bundledUrl = urlOf('../../esp32sim/esp32sim-bridge.wasm');
-          if (isNode) {
-            const buf = (await import('node:fs')).readFileSync(bundledUrl);
-            s3Bytes = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-          } else {
-            s3Bytes = await (await fetch(bundledUrl)).arrayBuffer();
-          }
-        } catch { s3Bytes = null; }
+        // Repo layout first (../../esp32sim/), then the published
+        // package layout (./vendor/ inside npm/, copied in by
+        // .github/workflows/publish.yml at pack time).
+        for (const rel of ['../../esp32sim/esp32sim-bridge.wasm', './vendor/esp32sim-bridge.wasm']) {
+          try {
+            const bundledUrl = urlOf(rel);
+            if (isNode) {
+              const buf = (await import('node:fs')).readFileSync(bundledUrl);
+              s3Bytes = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+            } else {
+              s3Bytes = await (await fetch(bundledUrl)).arrayBuffer();
+            }
+            break;
+          } catch { s3Bytes = null; }
+        }
       }
       // Same resolution as s3Wasm: bytes, or a path/URL string.
       let bleElfBytes = opts.s3BleElf;

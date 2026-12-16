@@ -24,6 +24,7 @@
     "js/",
     "pkg/",
     "fw/",
+    "vendor/",
     "README.md",
     "LICENSE*"
   ],

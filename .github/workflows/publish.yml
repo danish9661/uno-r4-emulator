@@ -1,0 +1,204 @@
+# Publish @danish9661/uno-r4-emulator to npm (+ GitHub release).
+#
+# Adapted from danish9661/STM32-emulator .github/workflows/publish.yml:
+# same triggers/inputs/permissions/provenance shape; differences are
+# this repo's: the package lives in npm/, the WASM is built with
+# cargo + wasm-bindgen (npm/scripts/build.mjs, 0.2.128), and the
+# vendored ESP32-S3 engine (esp32sim/ at repo root) is copied into
+# npm/vendor/ at pack time so the tarball bundles it (npm cannot
+# pack paths outside the package root). Supersedes the old
+# Minima-only npm-publish.yml.
+#
+# Required repo secret: NPM_TOKEN (npmjs automation token).
+# GITHUB_TOKEN is provided automatically.
+name: Publish to npm & GitHub Packages
+
+"on":
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to release from'
+        required: true
+        default: 'master'
+        type: choice
+        options:
+          - master
+      version:
+        description: 'Version (x.y.z, e.g. 1.2.0)'
+        required: true
+        type: string
+      description:
+        description: 'Release notes'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write # for npm provenance
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Run Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Rust + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-bindgen-cli (matches Cargo.lock 0.2.128)
+        run: |
+          curl -sSL -o /tmp/wasm-bindgen.tar.gz \
+            https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf /tmp/wasm-bindgen.tar.gz -C /tmp
+          echo /tmp/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl >> "$GITHUB_PATH"
+      - name: Install dependencies
+        run: npm install --prefix npm --ignore-scripts
+      - name: Build WASM package (npm/pkg + npm/fw)
+        run: node npm/scripts/build.mjs
+      - name: Rust proofs (small core, single-threaded)
+        run: cargo test --manifest-path core/ra4m1-core/Cargo.toml --lib -- --test-threads=1
+      - name: JS suites (modem/pace/session + fixture-gated ble/wifi/udp/server)
+        run: |
+          npm test --prefix npm
+          node --test npm/test/ble.test.mjs npm/test/wifi.test.mjs npm/test/udp-sketch.test.mjs npm/test/server-sketch.test.mjs
+
+  publish-npm:
+    name: Publish to npm Registry
+    needs: test
+    if: github.event_name != 'workflow_dispatch' || inputs.version != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+      - name: Install Rust + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-bindgen-cli (matches Cargo.lock 0.2.128)
+        run: |
+          curl -sSL -o /tmp/wasm-bindgen.tar.gz \
+            https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf /tmp/wasm-bindgen.tar.gz -C /tmp
+          echo /tmp/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl >> "$GITHUB_PATH"
+      - name: Install dependencies
+        run: npm install --prefix npm --ignore-scripts
+      - name: Build WASM package (npm/pkg + npm/fw)
+        run: node npm/scripts/build.mjs
+      - name: Bundle vendored ESP32-S3 engine into the package
+        run: |
+          mkdir -p npm/vendor
+          cp esp32sim/esp32sim-bridge.wasm npm/vendor/esp32sim-bridge.wasm
+          cp esp32sim/README.md npm/vendor/README.md
+          cp esp32sim/LICENSE-esp32sim npm/vendor/LICENSE-esp32sim
+          sha256sum npm/vendor/esp32sim-bridge.wasm
+      - name: Validate version
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if ! [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must match x.y.z (e.g. 1.2.0), got '${{ inputs.version }}'"
+            exit 1
+          fi
+      - name: Set version
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: npm
+        run: npm version ${{ inputs.version }} --no-git-tag-version
+      - name: Publish to npmjs.com
+        working-directory: npm
+        run: npm publish --access public --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  publish-gpr:
+    name: Publish to GitHub Packages
+    needs: test
+    # GPR needs a linked repository before the first scoped publish or the
+    # registry answers 403 permission_denied: write_package. Skip it (never
+    # block npm + release) until the package page exists. Unlike the STM32
+    # workflow no rename step is needed: the package name is already scoped
+    # (@danish9661/uno-r4-emulator).
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://npm.pkg.github.com'
+          scope: '@${{ github.repository_owner }}'
+      - name: Install dependencies
+        run: npm install --prefix npm --ignore-scripts
+      - name: Validate version
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if ! [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must match x.y.z (e.g. 1.2.0), got '${{ inputs.version }}'"
+            exit 1
+          fi
+      - name: Set version
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: npm
+        run: npm version ${{ inputs.version }} --no-git-tag-version
+      - name: Publish to GitHub Packages
+        working-directory: npm
+        run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  create-release:
+    name: Create Git Tag & GitHub Release
+    if: github.event_name == 'workflow_dispatch'
+    needs: [publish-npm]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+      - name: Validate version
+        run: |
+          if ! [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must match x.y.z (e.g. 1.2.0), got '${{ inputs.version }}'"
+            exit 1
+          fi
+      - name: Create and push tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          TAG="v${{ inputs.version }}"
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists locally"
+          else
+            git tag "$TAG"
+            echo "Created tag $TAG"
+          fi
+          git push origin "$TAG"
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2.2.1 # pin: 4637b1d21c1fd4dd6a676367595afa3c2a0002a4
+        with:
+          tag_name: v${{ inputs.version }}
+          name: v${{ inputs.version }}
+          body: ${{ inputs.description }}
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
